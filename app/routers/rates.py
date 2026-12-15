@@ -137,6 +137,10 @@ async def set_manual_rate(
     # Refrescar para obtener las relaciones
     db.refresh(rate)
 
+    # Limpiar alertas de divergencia pendientes para este par
+    from app.repositories.rate_alert_repository import RateAlertRepository
+    RateAlertRepository(db).acknowledge_for_pair(currency_pair.id)
+
     # Ejecutar scraper en background para actualizar tasas derivadas
     try:
         task = manual_scrape.delay()
@@ -325,6 +329,10 @@ async def disable_manual_rate(
 
     # Refrescar para obtener las relaciones
     db.refresh(rate)
+
+    # Limpiar alertas de divergencia pendientes para este par
+    from app.repositories.rate_alert_repository import RateAlertRepository
+    RateAlertRepository(db).acknowledge_for_pair(currency_pair.id)
 
     # Ejecutar scraper en background para obtener tasa actualizada automáticamente
     try:

@@ -91,3 +91,17 @@ class RateAlertRepository:
         self.db.commit()
         self.db.refresh(alert)
         return alert
+
+    def acknowledge_for_pair(self, currency_pair_id: int) -> int:
+        """Marca como vistas todas las alertas pendientes de un par al actualizar o desactivar su tasa manual."""
+        updated = (
+            self.db.query(RateAlert)
+            .filter(
+                RateAlert.currency_pair_id == currency_pair_id,
+                RateAlert.is_acknowledged.is_(False),
+            )
+            .update({RateAlert.is_acknowledged: True}, synchronize_session=False)
+        )
+        if updated:
+            self.db.commit()
+        return updated

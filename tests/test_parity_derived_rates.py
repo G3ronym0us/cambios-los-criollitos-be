@@ -86,3 +86,57 @@ def test_a_hundred_zelle_are_ninety_three_usdt(db, parity_and_derived):
     rate = _zelle_usdt(rates)
     usdt = WhatsAppRateResolver.apply_rate(100.0, rate.rate, rate.inverse_percentage)
     assert usdt == pytest.approx(93.0, abs=0.01)
+
+
+def test_manual_change_updates_children_before_returning(db, parity_and_derived):
+    _, child = parity_and_derived
+    repo = ExchangeRateRepository(db)
+
+    repo.set_manual_rate("USDT", "USDT", 2.0)
+
+    rate = repo.get_latest_rate("ZELLE", "USDT")
+    assert rate.currency_pair_id == child.id
+    assert rate.rate == pytest.approx(2 / 0.93)
+    assert rate.inverse_percentage is True
+    assert rate.percentage == 7
+
+
+def test_manual_child_keeps_price_and_updates_fallback_and_grandchild(db, parity_and_derived):
+    _, child = parity_and_derived
+    grandchild = CurrencyPair(
+        from_currency_id=_currency(db, "PAYPAL").id,
+        to_currency_id=_currency(db, "USDT").id,
+        pair_symbol="PAYPAL-USDT",
+        pair_type=PairType.DERIVED,
+        base_pair_id=child.id,
+        derived_percentage=10,
+        use_inverse_percentage=False,
+        is_active=True,
+    )
+    db.add(grandchild)
+    db.flush()
+    repo = ExchangeRateRepository(db)
+    repo.set_manual_rate("ZELLE", "USDT", 3.0)
+
+    repo.set_manual_rate("USDT", "USDT", 2.0)
+
+    rate = repo.get_latest_rate("ZELLE", "USDT")
+    assert rate.is_manual
+    assert rate.rate == 3.0
+    assert rate.automatic_rate == pytest.approx(2 / 0.93)
+    assert repo.get_latest_rate("PAYPAL", "USDT").rate == pytest.approx(2.7)
+
+    repo.remove_manual_rate("ZELLE", "USDT")
+
+    assert repo.get_latest_rate("PAYPAL", "USDT").rate == pytest.approx(2 / 0.93 * 0.9)
+
+
+def test_removing_manual_parent_updates_child_from_automatic_rate(db, parity_and_derived):
+    repo = ExchangeRateRepository(db)
+    parent = repo.get_latest_rate("USDT", "USDT")
+    parent.automatic_rate = 0.9
+    db.flush()
+
+    repo.remove_manual_rate("USDT", "USDT")
+
+    assert repo.get_latest_rate("ZELLE", "USDT").rate == pytest.approx(0.9 / 0.93)

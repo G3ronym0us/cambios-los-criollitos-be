@@ -167,6 +167,7 @@ class ExchangeRateRepository:
                 )
                 self.db.add(rate)
             
+            self._recalculate_descendants(rate)
             self.db.commit()
             return rate
             
@@ -181,6 +182,7 @@ class ExchangeRateRepository:
             rate = self.get_latest_rate(from_currency, to_currency)
             if rate and rate.is_manual:
                 rate.remove_manual_rate()
+                self._recalculate_descendants(rate)
                 self.db.commit()
                 return rate
             return None
@@ -188,6 +190,48 @@ class ExchangeRateRepository:
             print(f"❌ Error removiendo tasa manual: {e}")
             self.db.rollback()
             return None
+
+    def _recalculate_descendants(self, parent_rate: ExchangeRate) -> None:
+        """Propagate a manual change in the same transaction, without waiting for Celery.
+
+        Traverse by dependency so grandchildren use the updated effective child rate.
+        A child's own manual price remains effective; its automatic fallback is updated.
+        """
+        from app.repositories.currency_pair_repository import CurrencyPairRepository
+
+        children = {}
+        for pair in CurrencyPairRepository(self.db).get_pairs_with_base_rates():
+            if pair.is_active:
+                children.setdefault(pair.base_pair_id, []).append(pair)
+
+        pending = [parent_rate]
+        visited = {parent_rate.currency_pair_id}
+        while pending:
+            parent = pending.pop(0)
+            for pair in children.get(parent.currency_pair_id, []):
+                if pair.id in visited:
+                    continue
+                visited.add(pair.id)
+                calculated = ExchangeRate.create_safe(
+                    currency_pair_id=pair.id,
+                    from_currency=pair.from_currency.symbol,
+                    to_currency=pair.to_currency.symbol,
+                    rate=parent.rate,
+                    percentage=pair.derived_percentage,
+                    inverse_percentage=pair.use_inverse_percentage,
+                )
+                if calculated is None:
+                    raise ValueError(f"Cannot recalculate {pair.pair_symbol}")
+                previous = self.get_latest_rate(calculated.from_currency, calculated.to_currency)
+                if previous:
+                    previous.is_active = False
+                    if previous.is_manual:
+                        calculated.set_manual_rate(previous.manual_rate)
+                calculated.is_active = True
+                calculated.created_at = datetime.utcnow()
+                self.db.add(calculated)
+                pending.append(calculated)
+        self.db.flush()
 
     def cleanup_old_rates(self, days: int = 7):
         """Limpiar tasas antiguas"""

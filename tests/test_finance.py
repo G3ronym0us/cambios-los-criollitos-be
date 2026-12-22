@@ -70,10 +70,13 @@ def finance_client():
     session.flush()
 
     # VES -> USDT rate: 1000 Bs = 1 USDT (inverse_percentage=True -> USDT = VES / 1000)
-    rate = ExchangeRate.create_safe(
-        "VES", "USDT", 1000.0, source="binance_p2p", percentage=0, inverse_percentage=True
+    rate = ExchangeRate(
+        from_currency="VES",
+        to_currency="USDT",
+        rate=1000.0,
+        inverse_percentage=True,
+        is_active=True,
     )
-    rate.is_active = True
     session.add(rate)
 
     banesco = FinanceAccount(
@@ -133,7 +136,7 @@ def test_parse_banesco_and_bdv_csv_statements():
 
     bdv_csv = (
         "Fecha,Referencia,Concepto,Monto\n"
-        "22/12/2026,998877,PAGO MOVIL ENVIADO,-25.500,50\n"
+        '22/12/2026,998877,PAGO MOVIL ENVIADO,"-25.500,50"\n'
     )
     bdv_rows = parse_bank_statement("BDV", bdv_csv)
     assert len(bdv_rows) == 1

@@ -244,7 +244,7 @@ class WhatsAppClientRepository:
         self.db.flush()
         return row
 
-    def all_normalized_phones(self, client: WhatsAppClient) -> list[str]:
+    def all_normalized_phones(self, client: WhatsAppClient) -> List[str]:
         """Todos los teléfonos normalizados de este cliente (primario + adicionales), sin duplicados."""
         seen: list[str] = []
         primary = normalize_client_phone(client.phone)

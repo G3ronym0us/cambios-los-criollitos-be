@@ -15,6 +15,7 @@ from app.schemas.bot_config import (
     AdminBotConfigResponse,
     AdminBotConfigUpdateRequest,
     AllowedPhoneEntry,
+    MonitoredClientSummary,
     PartnerExtraPhoneCreateRequest,
     PartnerExtraPhoneResponse,
     PartnerSummaryResponse,
@@ -36,10 +37,13 @@ def _build_admin_response(repo: BotConfigRepository) -> AdminBotConfigResponse:
     effective_status = "OFFLINE" if is_stale else cfg.connection_status
     qr_code = cfg.qr_code if (not is_stale and effective_status == "QR_READY") else None
 
+    monitored = [
+        MonitoredClientSummary(**item)
+        for item in repo.list_monitored_clients_summary()
+    ]
     allowed = [
         AllowedPhoneEntry(phone=e["phone"], label=e.get("label"))
-        for e in (cfg.allowed_phones or [])
-        if isinstance(e, dict) and e.get("phone")
+        for e in repo.list_effective_allowed_phones()
     ]
     partners = [PartnerSummaryResponse(**p) for p in repo.list_partners_summary()]
 
@@ -47,6 +51,7 @@ def _build_admin_response(repo: BotConfigRepository) -> AdminBotConfigResponse:
         is_paused=bool(cfg.is_paused),
         monitor_mode=cfg.monitor_mode,
         allowed_phones=allowed,
+        monitored_clients=monitored,
         monitor_groups=bool(cfg.monitor_groups),
         connection_status=cfg.connection_status,
         effective_status=effective_status,

@@ -26,6 +26,16 @@ class WhatsAppClientUpsert(BaseModel):
         return value.strip().upper() if value else value
 
 
+class WhatsAppClientPhoneItem(BaseModel):
+    uuid: str
+    phone: str
+    label: Optional[str] = None
+    is_primary: bool = False
+
+    class Config:
+        from_attributes = True
+
+
 class WhatsAppClientResponse(BaseModel):
     uuid: UUID
     phone: str
@@ -38,6 +48,7 @@ class WhatsAppClientResponse(BaseModel):
     is_rate_setter: bool = False
     default_payment_info: Optional[str] = None
     default_payment_currency: Optional[str] = None
+    phones: List[WhatsAppClientPhoneItem] = []
     last_seen_at: Optional[datetime] = None
     created_at: datetime
     updated_at: Optional[datetime] = None

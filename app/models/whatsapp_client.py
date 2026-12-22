@@ -64,6 +64,12 @@ class WhatsAppClient(UUIDMixin, Base):
         back_populates="client",
         cascade="all, delete-orphan",
     )
+    phones = relationship(
+        "WhatsAppClientPhone",
+        back_populates="client",
+        cascade="all, delete-orphan",
+        order_by="WhatsAppClientPhone.id.asc()",
+    )
 
     def __repr__(self):
         return f"<WhatsAppClient(phone={self.phone}, name={self.display_name})>"
@@ -88,6 +94,7 @@ class WhatsAppClient(UUIDMixin, Base):
                 (a.currency for a in self.accounts if a.is_default), None
             ),
             "linked_group_jid": self.linked_group_jid,
+            "phones": [p.dict() for p in self.phones],
             "last_seen_at": self.last_seen_at,
             "created_at": self.created_at,
             "updated_at": self.updated_at,

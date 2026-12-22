@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_moderator_user
@@ -22,6 +22,9 @@ from app.schemas.client import (
     ClientCreate,
     ClientList,
     ClientPending,
+    ClientPhoneCreate,
+    ClientPhoneResponse,
+    ClientPhoneUpdate,
     ClientResponse,
     ClientUpdate,
     PendingDeliveryCreate,
@@ -114,12 +117,54 @@ async def add_client_loan_repayment(
 
 
 @router.post("", response_model=ClientResponse, status_code=status.HTTP_201_CREATED)
-async def create_entity_client(
+async def create_client(
     payload: ClientCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_moderator_user),  # mutación: moderador+
 ):
-    """Da de alta un negocio sin teléfono propio como cliente-entidad."""
+    """
+    Crea un cliente desde el panel:
+    - Con `phone`: cliente de WhatsApp real (crea su fila primaria en `whatsapp_client_phones`).
+    - Sin `phone`: cliente-entidad (negocio sin teléfono propio).
+    """
+    if payload.phone and payload.phone.strip():
+        pair_id = None
+        if payload.preferred_pair_uuid is not None:
+            pair = CurrencyPairRepository(db).get_by_uuid(payload.preferred_pair_uuid)
+            if pair is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Par de monedas no encontrado",
+                )
+            pair_id = pair.id
+        repo = WhatsAppClientRepository(db)
+        try:
+            client = repo.create_phone_client(
+                phone=payload.phone,
+                display_name=payload.display_name,
+                preferred_pair_id=pair_id,
+                is_tracked=payload.is_tracked,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = (
+                status.HTTP_409_CONFLICT
+                if "ya pertenece" in msg
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=code, detail=msg)
+        partner_info = repo.partner_info_by_client_ids([client]).get(client.id)
+        return ClientResponse(
+            **client.dict(),
+            partner_group_name=partner_info["group_name"] if partner_info else None,
+            balance=0.0,
+        )
+
+    if not payload.display_name or not payload.display_name.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El nombre es obligatorio para un cliente-entidad",
+        )
     try:
         entity = ClientEntityService(db).create(payload.display_name, payload.linked_group_jid)
     except QuoteServiceError as exc:
@@ -163,12 +208,16 @@ async def list_clients(
 
     client_ids = [c.id for c in items]
     balances = WhatsAppBalanceService(db).balances_by_client_ids(client_ids)
+    partner_info = repo.partner_info_by_client_ids(items)
     # Una sola consulta agregada para toda la página, no una por cliente.
     pending = pending_service.pending_by_client_ids(client_ids, pair)
     return ClientList(
         items=[
             ClientResponse(
                 **c.dict(),
+                partner_group_name=(
+                    partner_info[c.id]["group_name"] if c.id in partner_info else None
+                ),
                 balance=balances.get(c.id, 0.0),
                 pending_by_pair=pending.get(c.id, []),
             )
@@ -184,13 +233,18 @@ async def get_client(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_moderator_user),
 ):
-    client = WhatsAppClientRepository(db).get_by_uuid(client_uuid)
+    repo = WhatsAppClientRepository(db)
+    client = repo.get_by_uuid(client_uuid)
     if client is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente no encontrado")
     balance = WhatsAppBalanceService(db).get_balance(client.id)
     pending = ClientPendingService(db).pending_by_client_ids([client.id])
+    partner_info = repo.partner_info_by_client_ids([client]).get(client.id)
     return ClientResponse(
-        **client.dict(), balance=balance, pending_by_pair=pending.get(client.id, [])
+        **client.dict(),
+        partner_group_name=partner_info["group_name"] if partner_info else None,
+        balance=balance,
+        pending_by_pair=pending.get(client.id, []),
     )
 
 
@@ -262,7 +316,91 @@ async def update_client(
 
     db.commit()
     db.refresh(client)
-    return ClientResponse(**client.dict())
+    partner_info = repo.partner_info_by_client_ids([client]).get(client.id)
+    return ClientResponse(
+        **client.dict(),
+        partner_group_name=partner_info["group_name"] if partner_info else None,
+    )
+
+
+@router.post(
+    "/{client_uuid}/phones",
+    response_model=ClientPhoneResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_client_phone(
+    client_uuid: UUID,
+    payload: ClientPhoneCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    """Agrega un teléfono adicional de WhatsApp a un cliente (relación muchos-a-uno)."""
+    repo = WhatsAppClientRepository(db)
+    client = repo.get_by_uuid(client_uuid)
+    if client is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente no encontrado")
+    try:
+        row = repo.add_phone(
+            client,
+            payload.phone,
+            label=payload.label,
+            is_primary=payload.is_primary,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = (
+            status.HTTP_409_CONFLICT
+            if "ya pertenece" in msg or "ya está registrado" in msg
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=msg)
+    return ClientPhoneResponse(**row.dict())
+
+
+@router.patch("/{client_uuid}/phones/{phone_uuid}", response_model=ClientPhoneResponse)
+async def update_client_phone(
+    client_uuid: UUID,
+    phone_uuid: str,
+    payload: ClientPhoneUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    """Actualiza la etiqueta o promueve a teléfono principal uno de los números del cliente."""
+    repo = WhatsAppClientRepository(db)
+    client = repo.get_by_uuid(client_uuid)
+    if client is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente no encontrado")
+    row = repo.update_phone(
+        client,
+        phone_uuid,
+        label=payload.label,
+        update_label="label" in payload.model_fields_set,
+        is_primary=payload.is_primary,
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Teléfono no encontrado")
+    return ClientPhoneResponse(**row.dict())
+
+
+@router.delete("/{client_uuid}/phones/{phone_uuid}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_client_phone(
+    client_uuid: UUID,
+    phone_uuid: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    """Elimina un teléfono adicional de un cliente (no permite borrar el principal)."""
+    repo = WhatsAppClientRepository(db)
+    client = repo.get_by_uuid(client_uuid)
+    if client is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente no encontrado")
+    try:
+        deleted = repo.delete_phone(client, phone_uuid)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Teléfono no encontrado")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{client_uuid}/pending", response_model=ClientPending)

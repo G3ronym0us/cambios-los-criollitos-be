@@ -93,12 +93,20 @@ class WhatsAppQuoteService:
     # ---------- Cliente ----------
 
     def upsert_client(self, phone: str, display_name: Optional[str] = None) -> WhatsAppClient:
-        client = self.db.query(WhatsAppClient).filter(WhatsAppClient.phone == phone).first()
+        from app.repositories.whatsapp_client_repository import (
+            WhatsAppClientRepository,
+            normalize_client_phone,
+        )
+
+        client_repo = WhatsAppClientRepository(self.db)
+        client = client_repo.get_by_phone(phone)
         now = datetime.now(timezone.utc)
         if client is None:
-            client = WhatsAppClient(phone=phone, display_name=display_name, last_seen_at=now)
+            normalized = normalize_client_phone(phone) or phone
+            client = WhatsAppClient(phone=normalized, display_name=display_name, last_seen_at=now)
             self.db.add(client)
             self.db.flush()
+            client_repo.ensure_primary_phone_row(client)
             return client
 
         # El nombre que llega del bot es el que el contacto se puso en su propio WhatsApp, y
@@ -758,10 +766,14 @@ class WhatsAppQuoteService:
         return self.db.query(WhatsAppOperation).filter(WhatsAppOperation.uuid == op_uuid).first()
 
     def get_active_for_phone(self, phone: str) -> Optional[WhatsAppOperation]:
+        from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+        client = WhatsAppClientRepository(self.db).get_by_phone(phone)
+        if client is None:
+            return None
         return (
             self.db.query(WhatsAppOperation)
-            .join(WhatsAppClient, WhatsAppClient.id == WhatsAppOperation.client_id)
-            .filter(WhatsAppClient.phone == phone)
+            .filter(WhatsAppOperation.client_id == client.id)
             .filter(WhatsAppOperation.status.in_(
                 [WhatsAppOperationStatus.QUOTED, WhatsAppOperationStatus.PENDING]
             ))
@@ -824,7 +836,13 @@ class WhatsAppQuoteService:
         if phone or search:
             q = q.join(WhatsAppClient, WhatsAppClient.id == WhatsAppOperation.client_id)
         if phone:
-            q = q.filter(WhatsAppClient.phone == phone)
+            from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+            resolved_client = WhatsAppClientRepository(self.db).get_by_phone(phone)
+            if resolved_client is not None:
+                q = q.filter(WhatsAppOperation.client_id == resolved_client.id)
+            else:
+                q = q.filter(WhatsAppClient.phone == phone)
         if search:
             like = f"%{search.strip()}%"
             q = q.filter(
@@ -1598,36 +1616,69 @@ class WhatsAppQuoteService:
         active = self.get_active_for_phone(client_phone)
         if active is not None:
             return active
+        from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+        client = WhatsAppClientRepository(self.db).get_by_phone(client_phone)
+        if client is None:
+            return None
         return (
             self.db.query(WhatsAppOperation)
-            .join(WhatsAppClient, WhatsAppClient.id == WhatsAppOperation.client_id)
-            .filter(WhatsAppClient.phone == client_phone)
+            .filter(WhatsAppOperation.client_id == client.id)
             .order_by(WhatsAppOperation.created_at.desc())
             .first()
         )
 
     def list_partners(self) -> list[dict]:
         """
-        Lista socios: miembros de fondo con `whatsapp_phone` principal y/o teléfonos
-        adicionales en `user_whatsapp_phones`. Emite una entrada por cada teléfono activo
-        del socio para que `partnerCache` en el bot reconozca todos sus números.
+        Lista socios: miembros de fondo con `whatsapp_phone` principal, teléfonos
+        adicionales del cliente en `whatsapp_client_phones` y legacy `user_whatsapp_phones`.
+        Emite una entrada por cada teléfono activo del socio para que `partnerCache` en el
+        bot reconozca todos sus números.
         """
         from app.repositories.bot_config_repository import BotConfigRepository
+        from app.repositories.whatsapp_client_repository import (
+            WhatsAppClientRepository,
+            normalize_client_phone,
+        )
 
         aliases_by_user: dict[int, list[str]] = {}
-        for row in BotConfigRepository(self.db).list_partner_phones():
-            aliases_by_user.setdefault(row.user_id, []).append(row.phone)
+        try:
+            for row in BotConfigRepository(self.db).list_partner_phones():
+                d = normalize_client_phone(row.phone) or row.phone
+                aliases_by_user.setdefault(row.user_id, []).append(d)
+        except Exception:
+            pass
 
+        client_repo = WhatsAppClientRepository(self.db)
         members = self.db.query(FundGroupMember).all()
         result: list[dict] = []
         seen: set[tuple[str, Optional[str]]] = set()
         for m in members:
             phones: list[str] = []
+            seed_candidates: list[str] = []
             if m.whatsapp_phone:
-                phones.append(m.whatsapp_phone)
+                seed_candidates.append(normalize_client_phone(m.whatsapp_phone) or m.whatsapp_phone)
+            if m.user and m.user.phone_number:
+                d_user = normalize_client_phone(m.user.phone_number)
+                if d_user and d_user not in seed_candidates:
+                    seed_candidates.append(d_user)
             for extra in aliases_by_user.get(m.user_id, []):
-                if extra not in phones:
-                    phones.append(extra)
+                if extra not in seed_candidates:
+                    seed_candidates.append(extra)
+
+            for cand in seed_candidates:
+                if cand not in phones:
+                    phones.append(cand)
+                # Expand with all phones attached to the partner's WhatsAppClient
+                try:
+                    wc = client_repo.get_by_phone(cand)
+                except Exception:
+                    wc = None
+                if wc is not None:
+                    for cp in client_repo.all_normalized_phones(wc):
+                        if cp not in phones:
+                            phones.append(cp)
+
             if not phones:
                 continue
             group = m.group

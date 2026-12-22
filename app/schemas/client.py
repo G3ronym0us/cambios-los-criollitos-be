@@ -53,6 +53,28 @@ class ClientPending(BaseModel):
     operations: List[ClientPendingOperation] = []
 
 
+class ClientPhoneResponse(BaseModel):
+    uuid: str
+    phone: str
+    label: Optional[str] = None
+    is_primary: bool = False
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class ClientPhoneCreate(BaseModel):
+    phone: str
+    label: Optional[str] = None
+    is_primary: bool = False
+
+
+class ClientPhoneUpdate(BaseModel):
+    label: Optional[str] = None
+    is_primary: Optional[bool] = None
+
+
 class ClientResponse(BaseModel):
     uuid: UUID
     phone: str
@@ -68,6 +90,10 @@ class ClientResponse(BaseModel):
     default_payment_currency: Optional[str] = None
     # Grupo de WhatsApp vinculado; solo lo llevan los clientes-entidad.
     linked_group_jid: Optional[str] = None
+    # Teléfonos asociados al cliente (principal + adicionales).
+    phones: List[ClientPhoneResponse] = []
+    # Si el cliente corresponde a un socio de un fondo activo (ej. "Cambios Colombia").
+    partner_group_name: Optional[str] = None
     # Saldo a favor en USD (ledger whatsapp_balance_entries); 0 si no tiene.
     balance: float = 0.0
     # Deuda por entregar agrupada por par; lista vacía —no null— si no debe nada.
@@ -104,10 +130,15 @@ class ClientList(BaseModel):
 
 class ClientCreate(BaseModel):
     """
-    Alta manual de un cliente-entidad (un negocio sin teléfono en el bot). Los clientes
-    normales no se crean por aquí: nacen del tráfico del bot.
+    Alta manual de cliente desde `/admin/clients`:
+    - Con `phone`: cliente de WhatsApp real (crea `WhatsAppClient` + fila primaria en
+      `whatsapp_client_phones`).
+    - Sin `phone`: cliente-entidad (negocio sin teléfono propio; `display_name` obligatorio).
     """
-    display_name: str
+    phone: Optional[str] = None
+    display_name: Optional[str] = None
+    preferred_pair_uuid: Optional[UUID] = None
+    is_tracked: bool = True
     linked_group_jid: Optional[str] = None
 
 

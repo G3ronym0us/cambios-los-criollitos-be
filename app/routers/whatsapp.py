@@ -22,6 +22,7 @@ from app.schemas.bot_config import (
 )
 from app.repositories.bot_config_repository import BotConfigRepository
 from app.repositories.currency_pair_repository import CurrencyPairRepository
+from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
 from app.schemas.whatsapp import (
     WhatsAppAnalysisLog,
     WhatsAppAnalysisLogResponse,
@@ -482,7 +483,7 @@ def get_client(
     db: Session = Depends(get_db),
     principal: BotPrincipal = Depends(get_bot_principal),
 ):
-    client = db.query(WhatsAppClient).filter(WhatsAppClient.phone == phone).first()
+    client = WhatsAppClientRepository(db).get_by_phone(phone)
     if client is None:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Cliente no encontrado"})
     return WhatsAppClientResponse.model_validate(client.dict())
@@ -809,13 +810,14 @@ def get_bot_runtime_config(
     db: Session = Depends(get_db),
     principal: BotPrincipal = Depends(get_bot_principal),
 ):
-    """Configuración viva que el bot pollea cada ~15 s."""
-    cfg = BotConfigRepository(db).get_or_create_config()
-    phones = [
-        e["phone"]
-        for e in (cfg.allowed_phones or [])
-        if isinstance(e, dict) and e.get("phone")
-    ]
+    """Configuración viva que el bot pollea cada ~15 s.
+
+    `allowed_phones` se deriva directamente de los clientes activos (`is_tracked=True`,
+    `is_blocked=False`) y todos sus teléfonos en `whatsapp_client_phones`.
+    """
+    repo = BotConfigRepository(db)
+    cfg = repo.get_or_create_config()
+    phones = [e["phone"] for e in repo.list_effective_allowed_phones()]
     return BotRuntimeConfigResponse(
         is_paused=bool(cfg.is_paused),
         monitor_mode=cfg.monitor_mode,

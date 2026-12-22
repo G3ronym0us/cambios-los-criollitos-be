@@ -211,7 +211,9 @@ class WhatsAppPaymentService:
 
     def _client_ref(self, phone: str) -> tuple[Optional[str], Optional[str]]:
         """Devuelve (display_name, uuid) del cliente con ese teléfono, o (None, None)."""
-        client = self.db.query(WhatsAppClient).filter(WhatsAppClient.phone == phone).first()
+        from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+        client = WhatsAppClientRepository(self.db).get_by_phone(phone)
         if client is None:
             return None, None
         return client.display_name, str(client.uuid)

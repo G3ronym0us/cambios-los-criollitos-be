@@ -38,7 +38,9 @@ class WhatsAppBalanceService:
         return client
 
     def _client_by_phone(self, phone: str) -> WhatsAppClient:
-        client = self.db.query(WhatsAppClient).filter(WhatsAppClient.phone == phone).first()
+        from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+        client = WhatsAppClientRepository(self.db).get_by_phone(phone)
         if client is None:
             raise QuoteServiceError("client_not_found", f"Cliente {phone} no encontrado", 404)
         return client

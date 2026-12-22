@@ -47,10 +47,28 @@ class PartnerSummaryResponse(BaseModel):
     extra_phones: list[PartnerExtraPhoneResponse] = Field(default_factory=list)
 
 
+class MonitoredClientPhoneSummary(BaseModel):
+    uuid: str
+    phone: str
+    label: Optional[str] = None
+    is_primary: bool = False
+
+
+class MonitoredClientSummary(BaseModel):
+    uuid: str
+    display_name: Optional[str] = None
+    primary_phone: str
+    phones: list[MonitoredClientPhoneSummary] = Field(default_factory=list)
+    preferred_pair_symbol: Optional[str] = None
+    partner_username: Optional[str] = None
+    partner_group_name: Optional[str] = None
+
+
 class AdminBotConfigResponse(BaseModel):
     is_paused: bool
     monitor_mode: MonitorMode
     allowed_phones: list[AllowedPhoneEntry]
+    monitored_clients: list[MonitoredClientSummary] = Field(default_factory=list)
     monitor_groups: bool
     connection_status: BotConnectionStatus
     effective_status: BotConnectionStatus

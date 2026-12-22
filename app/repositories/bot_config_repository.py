@@ -194,6 +194,87 @@ class BotConfigRepository:
             return None
         return self.db.query(User).filter(User.uuid == parsed).first()
 
+    def list_monitored_clients_summary(self) -> list[dict]:
+        """
+        Clientes actualmente activos para el bot (`is_tracked=True`, `is_blocked=False`),
+        con todos sus teléfonos (`whatsapp_client_phones`), par por defecto y vínculo de socio.
+        """
+        from app.repositories.whatsapp_client_repository import (
+            WhatsAppClientRepository,
+            normalize_client_phone,
+        )
+
+        client_repo = WhatsAppClientRepository(self.db)
+        clients = client_repo.list_monitored_clients()
+        partner_info = client_repo.partner_info_by_client_ids(clients)
+
+        result: list[dict] = []
+        for c in clients:
+            phones_list: list[dict] = []
+            seen_digits: set[str] = set()
+            for p in c.phones:
+                d = normalize_client_phone(p.phone)
+                if not d or d in seen_digits:
+                    continue
+                seen_digits.add(d)
+                phones_list.append(
+                    {
+                        "uuid": p.uuid,
+                        "phone": d,
+                        "label": p.label,
+                        "is_primary": bool(p.is_primary),
+                    }
+                )
+            primary_digits = normalize_client_phone(c.phone)
+            if primary_digits and primary_digits not in seen_digits:
+                phones_list.insert(
+                    0,
+                    {
+                        "uuid": str(c.uuid),
+                        "phone": primary_digits,
+                        "label": None,
+                        "is_primary": True,
+                    },
+                )
+            if not phones_list:
+                # Entidades / grupos sin teléfono real no entran a la allowlist de teléfonos
+                continue
+            pinfo = partner_info.get(c.id)
+            result.append(
+                {
+                    "uuid": str(c.uuid),
+                    "display_name": c.display_name,
+                    "primary_phone": primary_digits or phones_list[0]["phone"],
+                    "phones": phones_list,
+                    "preferred_pair_symbol": c.preferred_pair.pair_symbol if c.preferred_pair else None,
+                    "partner_username": pinfo["username"] if pinfo else None,
+                    "partner_group_name": pinfo["group_name"] if pinfo else None,
+                }
+            )
+        return result
+
+    def list_effective_allowed_phones(self) -> list[dict]:
+        """
+        Lista plana de teléfonos permitidos derivada directamente de los clientes activos
+        (`is_tracked=True`, `is_blocked=False`) y todos sus teléfonos en `whatsapp_client_phones`.
+        """
+        seen: set[str] = set()
+        entries: list[dict] = []
+        for client in self.list_monitored_clients_summary():
+            base_label = client.get("display_name") or client.get("partner_username")
+            for p in client.get("phones", []):
+                digits = p["phone"]
+                if digits in seen:
+                    continue
+                seen.add(digits)
+                extra_label = p.get("label")
+                if base_label and extra_label:
+                    label = f"{base_label} ({extra_label})"
+                else:
+                    label = base_label or extra_label
+                entries.append({"phone": digits, "label": label})
+        return entries
+
     def list_partners_summary(self) -> list[dict]:
         """Devuelve socios (miembros de fondos activos) con su teléfono principal y aliases."""
         from app.models.fund import FundGroup, FundGroupMember

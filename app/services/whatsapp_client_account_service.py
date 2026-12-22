@@ -31,7 +31,9 @@ class WhatsAppClientAccountService:
         self.repo = WhatsAppClientAccountRepository(db)
 
     def _client_by_phone(self, phone: str) -> Optional[WhatsAppClient]:
-        return self.db.query(WhatsAppClient).filter(WhatsAppClient.phone == phone).first()
+        from app.repositories.whatsapp_client_repository import WhatsAppClientRepository
+
+        return WhatsAppClientRepository(self.db).get_by_phone(phone)
 
     def resolve(self, phone: str, alias: str, currency: str) -> AccountResolveResponse:
         client = self._client_by_phone(phone)

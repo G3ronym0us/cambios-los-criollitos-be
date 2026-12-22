@@ -7,6 +7,7 @@ from .fund import FundGroup, FundGroupMember, FundMovement
 from .rate_alert import RateAlert
 from .whatsapp_client import WhatsAppClient
 from .whatsapp_client_account import WhatsAppClientAccount
+from .whatsapp_client_phone import WhatsAppClientPhone
 from .whatsapp_operation import (
     WhatsAppOperation,
     WhatsAppOperationStatus,
@@ -43,7 +44,7 @@ from .finance import (
 
 __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "FundGroup", "FundGroupMember", "FundMovement", "RateAlert",
-           "WhatsAppClient", "WhatsAppClientAccount", "WhatsAppOperation", "WhatsAppOperationStatus",
+           "WhatsAppClient", "WhatsAppClientAccount", "WhatsAppClientPhone", "WhatsAppOperation", "WhatsAppOperationStatus",
            "WhatsAppAmountSide", "WhatsAppDeliveryStatus", "WhatsAppOperationMessage",
            "WhatsAppMessageAnalysis", "BcvRate",
            "WhatsAppIncomingPayment", "WhatsAppOutgoingPayment",

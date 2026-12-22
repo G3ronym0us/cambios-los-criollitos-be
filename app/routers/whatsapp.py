@@ -15,6 +15,12 @@ from app.database.connection import get_db
 from app.models.whatsapp_client import WhatsAppClient
 from app.models.whatsapp_operation import WhatsAppOperationScenario
 from app.models.whatsapp_payment import WhatsAppIncomingPayment, WhatsAppOutgoingPayment
+from app.schemas.bot_config import (
+    BotRuntimeConfigResponse,
+    BotStatusReportRequest,
+    BotStatusReportResponse,
+)
+from app.repositories.bot_config_repository import BotConfigRepository
 from app.repositories.currency_pair_repository import CurrencyPairRepository
 from app.schemas.whatsapp import (
     WhatsAppAnalysisLog,
@@ -794,3 +800,45 @@ async def refresh_bcv(
         return None
     latest = latest_bcv_rate(db, "USD")
     return BcvRateResponse.model_validate(latest.dict()) if latest else None
+
+
+# ---------- Bot runtime config & status ----------
+
+@router.get("/bot/config", response_model=BotRuntimeConfigResponse)
+def get_bot_runtime_config(
+    db: Session = Depends(get_db),
+    principal: BotPrincipal = Depends(get_bot_principal),
+):
+    """Configuración viva que el bot pollea cada ~15 s."""
+    cfg = BotConfigRepository(db).get_or_create_config()
+    phones = [
+        e["phone"]
+        for e in (cfg.allowed_phones or [])
+        if isinstance(e, dict) and e.get("phone")
+    ]
+    return BotRuntimeConfigResponse(
+        is_paused=bool(cfg.is_paused),
+        monitor_mode=cfg.monitor_mode,
+        allowed_phones=phones,
+        monitor_groups=bool(cfg.monitor_groups),
+        pending_command=cfg.pending_command,
+    )
+
+
+@router.post("/bot/status", response_model=BotStatusReportResponse)
+def report_bot_status(
+    payload: BotStatusReportRequest,
+    db: Session = Depends(get_db),
+    principal: BotPrincipal = Depends(get_bot_principal),
+):
+    """Heartbeat y reporte inmediato de estado/QR desde el bot."""
+    try:
+        BotConfigRepository(db).report_status(
+            connection_status=payload.connection_status,
+            qr_code=payload.qr_code,
+            connected_phone=payload.connected_phone,
+            ack_command=payload.ack_command,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return BotStatusReportResponse(ok=True)

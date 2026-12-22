@@ -1608,27 +1608,45 @@ class WhatsAppQuoteService:
 
     def list_partners(self) -> list[dict]:
         """
-        Lista socios: miembros de fondo con `whatsapp_phone` seteado. El bot usa esto para
-        detectar mensajes de socios (ej. Jean) y clasificar el escenario VIA_PARTNER.
+        Lista socios: miembros de fondo con `whatsapp_phone` principal y/o teléfonos
+        adicionales en `user_whatsapp_phones`. Emite una entrada por cada teléfono activo
+        del socio para que `partnerCache` en el bot reconozca todos sus números.
         """
-        members = (
-            self.db.query(FundGroupMember)
-            .filter(FundGroupMember.whatsapp_phone.isnot(None))
-            .all()
-        )
+        from app.repositories.bot_config_repository import BotConfigRepository
+
+        aliases_by_user: dict[int, list[str]] = {}
+        for row in BotConfigRepository(self.db).list_partner_phones():
+            aliases_by_user.setdefault(row.user_id, []).append(row.phone)
+
+        members = self.db.query(FundGroupMember).all()
         result: list[dict] = []
+        seen: set[tuple[str, Optional[str]]] = set()
         for m in members:
+            phones: list[str] = []
+            if m.whatsapp_phone:
+                phones.append(m.whatsapp_phone)
+            for extra in aliases_by_user.get(m.user_id, []):
+                if extra not in phones:
+                    phones.append(extra)
+            if not phones:
+                continue
             group = m.group
-            result.append({
-                "whatsapp_phone": m.whatsapp_phone,
-                "user_uuid": m.user.uuid if m.user else None,
-                "username": m.user.username if m.user else None,
-                "group_uuid": group.uuid if group else None,
-                "group_name": group.name if group else None,
-                "group_currency": group.currency if group else None,
-                "group_jid": group.whatsapp_group_jid if group else None,
-                "is_fund_manager": bool(m.is_fund_manager),
-            })
+            group_uuid = group.uuid if group else None
+            for phone in phones:
+                key = (phone, group_uuid)
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append({
+                    "whatsapp_phone": phone,
+                    "user_uuid": m.user.uuid if m.user else None,
+                    "username": m.user.username if m.user else None,
+                    "group_uuid": group_uuid,
+                    "group_name": group.name if group else None,
+                    "group_currency": group.currency if group else None,
+                    "group_jid": group.whatsapp_group_jid if group else None,
+                    "is_fund_manager": bool(m.is_fund_manager),
+                })
         return result
 
     def get_stats(self) -> dict:

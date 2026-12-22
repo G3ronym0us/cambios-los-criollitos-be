@@ -33,6 +33,7 @@ from .bank_email import (
     BankEmailVerification,
     BankEmailVerificationStatus,
 )
+from .bot_config import WhatsAppBotConfig, UserWhatsAppPhone
 
 __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "FundGroup", "FundGroupMember", "FundMovement", "RateAlert",
@@ -46,4 +47,5 @@ __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "PushSubscription", "OperationProfitAllocation",
            "ProfitAllocationDestination",
            "BankEmailNotification", "BankEmailVerification",
-           "BankEmailVerificationStatus"]
+           "BankEmailVerificationStatus",
+           "WhatsAppBotConfig", "UserWhatsAppPhone"]

@@ -34,6 +34,12 @@ from .bank_email import (
     BankEmailVerificationStatus,
 )
 from .bot_config import WhatsAppBotConfig, UserWhatsAppPhone
+from .finance import (
+    FinanceAccount,
+    FinanceMovement,
+    FinanceClassificationRule,
+    FinanceSyncRun,
+)
 
 __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "FundGroup", "FundGroupMember", "FundMovement", "RateAlert",
@@ -48,4 +54,6 @@ __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "ProfitAllocationDestination",
            "BankEmailNotification", "BankEmailVerification",
            "BankEmailVerificationStatus",
-           "WhatsAppBotConfig", "UserWhatsAppPhone"]
+           "WhatsAppBotConfig", "UserWhatsAppPhone",
+           "FinanceAccount", "FinanceMovement",
+           "FinanceClassificationRule", "FinanceSyncRun"]

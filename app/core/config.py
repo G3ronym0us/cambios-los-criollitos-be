@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     
     # URLs de fuentes de datos
     BINANCE_API_URL: str = "https://api.binance.com/api/v3"
+    BINANCE_API_KEY: Optional[str] = None
+    BINANCE_API_SECRET: Optional[str] = None
     COINDESK_API_URL: str = "https://api.coindesk.com/v1"
     
     # =================

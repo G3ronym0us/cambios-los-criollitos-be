@@ -1,0 +1,230 @@
+from datetime import datetime, timezone
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+
+@compiles(PG_UUID, "sqlite")
+def _compile_pg_uuid_sqlite(_type, _compiler, **_kw):
+    return "CHAR(36)"
+
+
+from app.core.bot_auth import BotPrincipal, get_bot_principal
+from app.core.dependencies import get_moderator_user
+from app.database.connection import Base, get_db
+from app.enums.user_roles import UserRole
+from app.models.currency import Currency
+from app.models.currency_pair import CurrencyPair
+from app.models.exchange_rate import ExchangeRate
+from app.models.finance import (
+    FinanceAccount,
+    FinanceClassificationRule,
+    FinanceMovement,
+    FinanceSyncRun,
+)
+from app.models.transaction import Transaction, TransactionProfitSplit, TransactionStatus
+from app.models.user import User
+from app.routers import finance
+from app.services.bank_statement_parsers import parse_bank_statement
+
+
+@pytest.fixture
+def finance_client():
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            User.__table__,
+            Currency.__table__,
+            CurrencyPair.__table__,
+            ExchangeRate.__table__,
+            Transaction.__table__,
+            TransactionProfitSplit.__table__,
+            FinanceAccount.__table__,
+            FinanceMovement.__table__,
+            FinanceClassificationRule.__table__,
+            FinanceSyncRun.__table__,
+        ],
+    )
+    session = Session(engine)
+
+    user = User(
+        username="diohandres",
+        email="dio@test.local",
+        hashed_password="x",
+        role=UserRole.ROOT,
+        is_active=True,
+        is_verified=True,
+    )
+    session.add(user)
+    session.flush()
+
+    # VES -> USDT rate: 1000 Bs = 1 USDT (inverse_percentage=True -> USDT = VES / 1000)
+    rate = ExchangeRate.create_safe(
+        "VES", "USDT", 1000.0, source="binance_p2p", percentage=0, inverse_percentage=True
+    )
+    rate.is_active = True
+    session.add(rate)
+
+    banesco = FinanceAccount(
+        provider="BANESCO",
+        account_type="BANK",
+        label="Banesco (Bs)",
+        currency="VES",
+        is_active=True,
+    )
+    bdv = FinanceAccount(
+        provider="BDV",
+        account_type="BANK",
+        label="Banco de Venezuela (Bs)",
+        currency="VES",
+        is_active=True,
+    )
+    binance_acc = FinanceAccount(
+        provider="BINANCE",
+        account_type="CRYPTO",
+        label="Binance (USDT)",
+        currency="USDT",
+        is_active=True,
+    )
+    session.add_all([banesco, bdv, binance_acc])
+    session.commit()
+
+    app = FastAPI()
+    app.include_router(finance.router)
+
+    def _get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = _get_db
+    app.dependency_overrides[get_bot_principal] = lambda: BotPrincipal(service_user=user)
+    app.dependency_overrides[get_moderator_user] = lambda: user
+
+    yield TestClient(app), session, user, banesco, bdv, binance_acc
+
+    session.close()
+    engine.dispose()
+
+
+def test_parse_banesco_and_bdv_csv_statements():
+    banesco_csv = (
+        "Fecha;Referencia;Descripcion;Debito;Credito\n"
+        "22/12/2026;00112233;COMPRA POS FARMATODO;15.000,00;\n"
+        "22/12/2026;00112234;PAGO MOVIL RECIBIDO JUAN;;50.000,00\n"
+    )
+    rows = parse_bank_statement("BANESCO", banesco_csv)
+    assert len(rows) == 2
+    assert rows[0].direction == "OUT"
+    assert rows[0].amount == 15000.0
+    assert rows[0].channel == "CARD_POS"
+    assert rows[1].direction == "IN"
+    assert rows[1].amount == 50000.0
+    assert rows[1].channel == "PAGO_MOVIL"
+
+    bdv_csv = (
+        "Fecha,Referencia,Concepto,Monto\n"
+        "22/12/2026,998877,PAGO MOVIL ENVIADO,-25.500,50\n"
+    )
+    bdv_rows = parse_bank_statement("BDV", bdv_csv)
+    assert len(bdv_rows) == 1
+    assert bdv_rows[0].direction == "OUT"
+    assert bdv_rows[0].amount == 25500.50
+    assert bdv_rows[0].channel == "PAGO_MOVIL"
+
+
+def test_ingest_idempotent_usdt_conversion_rules_and_weekly_summary(finance_client):
+    client, db, user, banesco, _bdv, _binance = finance_client
+
+    # Add a custom rule: FARMATODO -> EXPENSE_PERSONAL / Salud
+    rule_res = client.post(
+        "/admin/finance/rules",
+        json={
+            "name": "Farmatodo salud",
+            "provider": "BANESCO",
+            "keyword": "farmatodo",
+            "classification": "EXPENSE_PERSONAL",
+            "category": "Salud",
+        },
+    )
+    assert rule_res.status_code == 201
+
+    # Seed a completed exchange transaction with 20 USDT profit for the user on Monday 2026-12-21
+    tx = Transaction(
+        user_id=user.id,
+        from_amount=500.0,
+        to_amount=500000.0,
+        exchange_rate=1000.0,
+        status=TransactionStatus.COMPLETED,
+        completed_at=datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc),
+    )
+    db.add(tx)
+    db.flush()
+    db.add(
+        TransactionProfitSplit(
+            transaction_id=tx.id,
+            user_id=user.id,
+            profit_percentage=4.0,
+            profit_amount=20.0,
+            profit_amount_usdt=20.0,
+        )
+    )
+    db.commit()
+
+    # Ingest 2 Banesco movements via companion scraper endpoint:
+    # 1) 30,000 Bs (= 30 USDT) at Farmatodo -> EXPENSE_PERSONAL / Salud (exceeds 20 USDT profit!)
+    # 2) 100,000 Bs (= 100 USDT) P2P -> BUSINESS_FLOW (must NOT count as personal expense)
+    payload = {
+        "provider": "BANESCO",
+        "source": "PLAYWRIGHT_LOCAL",
+        "current_balance": 250000.0,
+        "items": [
+            {
+                "external_id": "banesco:ref1",
+                "occurred_at": "2026-12-22T15:00:00Z",
+                "direction": "OUT",
+                "amount": 30000.0,
+                "currency": "VES",
+                "channel": "CARD_POS",
+                "description": "COMPRA POS FARMATODO CARACAS",
+                "reference": "ref1",
+            },
+            {
+                "external_id": "banesco:ref2",
+                "occurred_at": "2026-12-22T16:00:00Z",
+                "direction": "OUT",
+                "amount": 100000.0,
+                "currency": "VES",
+                "channel": "BINANCE_P2P",
+                "description": "PAGO CAMBIO CLIENTE",
+                "reference": "ref2",
+            },
+        ],
+    }
+    res1 = client.post("/finance/ingest", json=payload)
+    assert res1.status_code == 200
+    assert res1.json()["inserted_count"] == 2
+
+    # Re-ingesting the same items is idempotent (0 new inserts)
+    res2 = client.post("/finance/ingest", json=payload)
+    assert res2.status_code == 200
+    assert res2.json()["inserted_count"] == 0
+
+    # Weekly summary for week of 2026-12-21
+    summary = client.get("/admin/finance/summary?week_start=2026-12-21").json()
+    assert summary["exchange_profits_usdt"] == 20.0
+    assert summary["total_income_usdt"] == 20.0
+    assert summary["total_expenses_usdt"] == 30.0
+    assert summary["net_usdt"] == -10.0
+    assert summary["health_status"] == "OVERSPENDING"
+    assert summary["business_flow_out_usdt"] == 100.0
+    assert summary["expenses_by_category"] == [{"category": "Salud", "amount_usdt": 30.0}]

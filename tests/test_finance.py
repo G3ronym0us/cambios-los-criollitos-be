@@ -71,6 +71,7 @@ def finance_client():
 
     # VES -> USDT rate: 1000 Bs = 1 USDT (inverse_percentage=True -> USDT = VES / 1000)
     rate = ExchangeRate(
+        currency_pair_id=1,
         from_currency="VES",
         to_currency="USDT",
         rate=1000.0,

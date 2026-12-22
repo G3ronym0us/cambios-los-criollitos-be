@@ -271,6 +271,16 @@ async def sync_binance_now(
     )
 
 
+@router.post("/admin/finance/reconcile")
+def reconcile_binance_and_banks(
+    days: int = Query(30, ge=1, le=180),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    """Cruza movimientos de Binance P2P (VES) con Banesco/BDV y marca los pares como TRANSFER_INTERNAL."""
+    return FinanceService(db).reconcile_binance_and_banks(days=days)
+
+
 @router.post("/finance/ingest", response_model=FinanceIngestResponse)
 def ingest_from_companion_scraper(
     payload: FinanceIngestRequest,

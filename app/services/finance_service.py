@@ -177,7 +177,120 @@ class FinanceService:
             fetched_count=fetched,
             inserted_count=inserted,
         )
+        if inserted > 0:
+            self.reconcile_binance_and_banks()
         return fetched, inserted
+
+    def reconcile_binance_and_banks(self, days: int = 30) -> dict:
+        """
+        Cruza movimientos de Binance P2P (en VES) con movimientos bancarios (Banesco, BDV, etc.):
+        - Binance P2P SELL (OUT) <-> Banco IN por el mismo monto en VES (±0.5% o ±1 Bs) en ±1 día
+        - Binance P2P BUY (IN)   <-> Banco OUT por el mismo monto en VES (±0.5% o ±1 Bs) en ±1 día
+
+        Marca ambos lados como `TRANSFER_INTERNAL` (salvo que el usuario los haya bloqueado
+        manualmente) y guarda el vínculo cruzado en `matched_operation_uuid`.
+        """
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        all_movs = self.repo.list_movements_in_range(since, datetime.now(timezone.utc) + timedelta(days=1))
+
+        p2p_movs: list[tuple[FinanceMovement, float, date]] = []
+        bank_movs: list[tuple[FinanceMovement, date]] = []
+
+        for m in all_movs:
+            acc = m.account
+            if not acc:
+                continue
+            ts = m.occurred_at if m.occurred_at.tzinfo else m.occurred_at.replace(tzinfo=timezone.utc)
+            day_ve = ts.astimezone(CARACAS_TZ).date()
+            if acc.provider == "BINANCE" and m.channel == "BINANCE_P2P":
+                raw = m.raw_payload or {}
+                fiat = str(raw.get("fiat") or "").upper()
+                if fiat != "VES":
+                    continue
+                try:
+                    fiat_amt = float(raw.get("totalPrice") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if fiat_amt > 0:
+                    p2p_movs.append((m, fiat_amt, day_ve))
+            elif acc.account_type == "BANK" and m.currency == "VES" and m.channel != "FEE":
+                bank_movs.append((m, day_ve))
+
+        used_bank_ids: set[int] = set()
+        used_p2p_ids: set[int] = set()
+        # Respetar cruces ya existentes
+        for m, _, _ in p2p_movs:
+            if m.matched_operation_uuid:
+                used_p2p_ids.add(m.id)
+        for m, _ in bank_movs:
+            if m.matched_operation_uuid:
+                used_bank_ids.add(m.id)
+
+        # Construir candidatos (menor diferencia de fecha, luego menor diferencia de monto)
+        candidates: list[tuple[int, float, FinanceMovement, float, FinanceMovement]] = []
+        for pm, fiat_amt, p_day in p2p_movs:
+            if pm.id in used_p2p_ids:
+                continue
+            expected_bank_dir = "IN" if pm.direction == "OUT" else "OUT"
+            tol = max(1.0, fiat_amt * 0.005)
+            for bm, b_day in bank_movs:
+                if bm.id in used_bank_ids:
+                    continue
+                if bm.direction != expected_bank_dir:
+                    continue
+                day_diff = abs((p_day - b_day).days)
+                if day_diff > 1:
+                    continue
+                amt_diff = abs(bm.amount - fiat_amt)
+                if amt_diff <= tol:
+                    candidates.append((day_diff, amt_diff, pm, fiat_amt, bm))
+
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        matched_pairs: list[dict] = []
+        total_usdt = 0.0
+
+        for _dd, _ad, pm, fiat_amt, bm in candidates:
+            if pm.id in used_p2p_ids or bm.id in used_bank_ids:
+                continue
+            used_p2p_ids.add(pm.id)
+            used_bank_ids.add(bm.id)
+            bank_provider = bm.account.provider if bm.account else "BANCO"
+            cat = f"Cruce Binance ↔ {bank_provider}"
+
+            pm.matched_operation_uuid = bm.uuid
+            if not pm.classification_locked:
+                pm.classification = "TRANSFER_INTERNAL"
+                pm.category = cat
+
+            bm.matched_operation_uuid = pm.uuid
+            if not bm.classification_locked:
+                bm.classification = "TRANSFER_INTERNAL"
+                bm.category = cat
+
+            total_usdt += float(pm.amount_usdt or 0.0)
+            matched_pairs.append(
+                {
+                    "binance_uuid": pm.uuid,
+                    "bank_uuid": bm.uuid,
+                    "bank_provider": bank_provider,
+                    "binance_direction": pm.direction,
+                    "bank_direction": bm.direction,
+                    "amount_usdt": round(float(pm.amount_usdt or 0.0), 2),
+                    "amount_ves": round(float(bm.amount), 2),
+                    "binance_ref": pm.reference,
+                    "bank_ref": bm.reference,
+                    "occurred_at": pm.occurred_at.isoformat(),
+                }
+            )
+
+        if matched_pairs:
+            self.db.commit()
+
+        return {
+            "matched_count": len(matched_pairs),
+            "matched_usdt_total": round(total_usdt, 2),
+            "pairs": matched_pairs,
+        }
 
     def import_bank_csv(self, account: FinanceAccount, csv_content: str) -> tuple[int, int]:
         parsed: list[ParsedBankMovement] = parse_bank_statement(

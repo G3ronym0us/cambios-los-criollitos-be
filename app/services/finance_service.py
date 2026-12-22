@@ -238,8 +238,9 @@ class FinanceService:
                     continue
                 if bm.direction != expected_bank_dir:
                     continue
+                # Hasta 3 días de diferencia: Banesco contabiliza fin de semana / después de 10pm el siguiente día hábil
                 day_diff = abs((p_day - b_day).days)
-                if day_diff > 1:
+                if day_diff > 3:
                     continue
                 amt_diff = abs(bm.amount - fiat_amt)
                 if amt_diff <= tol:

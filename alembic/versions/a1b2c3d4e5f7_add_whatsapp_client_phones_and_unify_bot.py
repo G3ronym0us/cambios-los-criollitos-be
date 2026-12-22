@@ -251,7 +251,7 @@ def upgrade():
             if cid is not None:
                 active_client_ids.add(cid)
     for cid, (_raw_phone, display_name, _pref) in client_info.items():
-        if display_name and "dionis" in display_name.lower():
+        if _norm_phone(_raw_phone) and display_name and "dionis" in display_name.lower():
             active_client_ids.add(cid)
 
     # 4. Deactivate all clients first, then activate only the selected client(s) (Dionis).

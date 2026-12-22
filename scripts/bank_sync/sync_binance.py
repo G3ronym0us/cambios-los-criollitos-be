@@ -16,24 +16,39 @@ Uso:
 import argparse
 import hashlib
 import hmac
+import json
 import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Optional
+from urllib.error import HTTPError
 from urllib.parse import urlencode
-
-import requests
+from urllib.request import Request, urlopen
 
 BINANCE_BASE = "https://api.binance.com"
+
+
+def _load_local_env() -> None:
+    env_path = Path(__file__).resolve().parent / ".env.local"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_local_env()
 
 
 class LocalBinanceClient:
     def __init__(self, api_key: str, api_secret: str):
         self.api_key = api_key.strip()
         self.api_secret = api_secret.strip()
-        self.session = requests.Session()
-        self.session.headers.update({"X-MBX-APIKEY": self.api_key})
 
     def _signed_request(self, method: str, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         clean = {k: v for k, v in (params or {}).items() if v is not None}
@@ -46,12 +61,17 @@ class LocalBinanceClient:
             hashlib.sha256,
         ).hexdigest()
         url = f"{BINANCE_BASE}{path}?{query}&signature={sig}"
-        resp = self.session.request(method, url, timeout=20)
-        data = resp.json()
-        if resp.status_code >= 400:
-            msg = data.get("msg") if isinstance(data, dict) else str(data)
-            raise RuntimeError(f"Binance {path} HTTP {resp.status_code}: {msg}")
-        return data
+        req = Request(url, method=method, headers={"X-MBX-APIKEY": self.api_key, "User-Agent": "CriollitosSync/1.0"})
+        try:
+            with urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                msg = json.loads(body).get("msg", body)
+            except Exception:
+                msg = body
+            raise RuntimeError(f"Binance {path} HTTP {exc.code}: {msg}") from exc
 
     def fetch_p2p(self, start_ms: int, end_ms: int) -> list[dict]:
         items: list[dict] = []
@@ -220,7 +240,7 @@ def main() -> None:
     parser.add_argument("--days", type=int, default=14, help="Días hacia atrás a sincronizar (default: 14)")
     parser.add_argument(
         "--backend-url",
-        default=os.environ.get("CRIOLLITOS_API_URL", "https://rates.cambiosloscriollitos.com"),
+        default=os.environ.get("CRIOLLITOS_API_URL", "https://api.cambiosloscriollitos.com"),
     )
     parser.add_argument("--bot-token", default=os.environ.get("BOT_API_KEY", ""))
     parser.add_argument("--api-key", default=os.environ.get("BINANCE_API_KEY", ""))
@@ -258,19 +278,26 @@ def main() -> None:
         print(f"[Binance] Saldo USDT actual (Spot + Funding): {balance:.2f} USDT")
 
     url = f"{args.backend_url.rstrip('/')}/finance/ingest"
-    resp = requests.post(
-        url,
-        headers={"X-Bot-Token": args.bot_token, "Content-Type": "application/json"},
-        json={
+    body = json.dumps(
+        {
             "provider": "BINANCE",
             "source": "BINANCE_LOCAL",
             "current_balance": balance,
             "items": items,
+        }
+    ).encode("utf-8")
+    req = Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "X-Bot-Token": args.bot_token,
+            "Content-Type": "application/json",
+            "User-Agent": "CriollitosSync/1.0",
         },
-        timeout=30,
     )
-    resp.raise_for_status()
-    res = resp.json()
+    with urlopen(req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
     print(
         f"[Binance] Subido al backend: leídos={res['fetched_count']}, nuevos={res['inserted_count']}"
     )

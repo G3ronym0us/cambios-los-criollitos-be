@@ -33,6 +33,21 @@ from playwright.sync_api import Page, sync_playwright
 
 CARACAS_TZ = ZoneInfo("America/Caracas")
 
+
+def _load_local_env() -> None:
+    env_path = Path(__file__).resolve().parent / ".env.local"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_local_env()
+
 BANK_CONFIGS = {
     "banesco": {
         "provider": "BANESCO",
@@ -209,7 +224,7 @@ def main() -> None:
     parser.add_argument("--bank", required=True, choices=list(BANK_CONFIGS.keys()))
     parser.add_argument(
         "--backend-url",
-        default=os.environ.get("CRIOLLITOS_API_URL", "https://rates.cambiosloscriollitos.com"),
+        default=os.environ.get("CRIOLLITOS_API_URL", "https://api.cambiosloscriollitos.com"),
     )
     parser.add_argument("--bot-token", default=os.environ.get("BOT_API_KEY", ""))
     parser.add_argument("--balance", type=float, default=None, help="Saldo actual opcional en Bs")

@@ -4,8 +4,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+
+
+@compiles(PG_UUID, "sqlite")
+def _compile_pg_uuid_sqlite(_type, _compiler, **_kw):
+    return "CHAR(36)"
 
 from app.core.bot_auth import BotPrincipal, get_bot_principal
 from app.core.dependencies import get_moderator_user

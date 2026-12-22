@@ -1,6 +1,13 @@
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
+
+
+@compiles(PG_UUID, "sqlite")
+def _compile_pg_uuid_sqlite(_type, _compiler, **_kw):
+    return "CHAR(36)"
 
 from app.database.connection import Base
 from app.models.bot_config import UserWhatsAppPhone, WhatsAppBotConfig

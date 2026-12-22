@@ -1,4 +1,5 @@
 import re
+import uuid as _uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -187,7 +188,11 @@ class BotConfigRepository:
         return True
 
     def get_user_by_uuid(self, user_uuid: str) -> Optional[User]:
-        return self.db.query(User).filter(User.uuid == user_uuid).first()
+        try:
+            parsed = _uuid.UUID(str(user_uuid))
+        except ValueError:
+            return None
+        return self.db.query(User).filter(User.uuid == parsed).first()
 
     def list_partners_summary(self) -> list[dict]:
         """Devuelve socios (miembros de fondos activos) con su teléfono principal y aliases."""
@@ -214,7 +219,7 @@ class BotConfigRepository:
                     seen_users[m.user_id]["group_name"] += f", {m.group.name}"
                 continue
             seen_users[m.user_id] = {
-                "user_uuid": m.user.uuid,
+                "user_uuid": str(m.user.uuid),
                 "username": m.user.username,
                 "group_name": m.group.name if m.group else "",
                 "primary_phone": m.whatsapp_phone or m.user.phone_number,

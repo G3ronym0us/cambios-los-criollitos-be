@@ -1,3 +1,5 @@
+import uuid as _uuid
+
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -32,6 +34,7 @@ class UserWhatsAppPhone(UUIDMixin, Base):
 
     __tablename__ = "user_whatsapp_phones"
 
+    uuid = Column(String(36), unique=True, nullable=False, default=lambda: str(_uuid.uuid4()), index=True)
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     phone = Column(String(32), unique=True, nullable=False, index=True)

@@ -49,11 +49,21 @@ class LocalBinanceClient:
     def __init__(self, api_key: str, api_secret: str):
         self.api_key = api_key.strip()
         self.api_secret = api_secret.strip()
+        self.time_offset_ms = self._sync_server_time_offset()
+
+    def _sync_server_time_offset(self) -> int:
+        try:
+            req = Request(f"{BINANCE_BASE}/api/v3/time", headers={"User-Agent": "CriollitosSync/1.0"})
+            with urlopen(req, timeout=10) as resp:
+                server_ms = int(json.loads(resp.read().decode("utf-8"))["serverTime"])
+            return server_ms - int(time.time() * 1000)
+        except Exception:
+            return 0
 
     def _signed_request(self, method: str, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         clean = {k: v for k, v in (params or {}).items() if v is not None}
-        clean["timestamp"] = int(time.time() * 1000)
-        clean.setdefault("recvWindow", 10000)
+        clean["timestamp"] = int(time.time() * 1000) + self.time_offset_ms
+        clean.setdefault("recvWindow", 15000)
         query = urlencode(clean)
         sig = hmac.new(
             self.api_secret.encode("utf-8"),

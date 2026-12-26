@@ -39,6 +39,9 @@ from .finance import (
     FinanceAccount,
     FinanceMovement,
     FinanceClassificationRule,
+    FinanceObligation,
+    FinanceObligationAdjustment,
+    FinanceSnapshot,
     FinanceSyncRun,
 )
 
@@ -57,4 +60,6 @@ __all__ = ["User", "ExchangeRate", "Transaction", "Currency", "CurrencyPair",
            "BankEmailVerificationStatus",
            "WhatsAppBotConfig", "UserWhatsAppPhone",
            "FinanceAccount", "FinanceMovement",
-           "FinanceClassificationRule", "FinanceSyncRun"]
+           "FinanceClassificationRule", "FinanceObligation",
+           "FinanceObligationAdjustment", "FinanceSnapshot",
+           "FinanceSyncRun"]

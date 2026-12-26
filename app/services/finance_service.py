@@ -6,6 +6,7 @@ Servicio principal de Finanzas Personales:
 - Resumen semanal en USDT (lunes a domingo, Caracas) incluyendo ganancias por cambios
 """
 
+import uuid as _uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -48,12 +49,44 @@ class FinanceService:
         cur = (currency or "USDT").upper().strip()
         if cur in {"USDT", "USD", "USDC", "BUSD"}:
             return (round(float(amount), 4), 1.0)
+        if cur == "USD_BCV":
+            bcv = self.repo.get_latest_bcv_usd_rate()
+            if not bcv:
+                return (0.0, None)
+            ves_amount = float(amount) * bcv
+            usdt, _ves_rate = self.convert_to_usdt(ves_amount, "VES")
+            return (round(float(usdt), 4), bcv)
         rate_info = self.repo.get_latest_usdt_rate(cur)
         if rate_info is None:
             return (0.0, None)
         rate, inverse = rate_info
         usdt = (amount / rate) if inverse else (amount * rate)
         return (round(float(usdt), 4), rate)
+
+    @staticmethod
+    def infer_account_pocket(account: FinanceAccount) -> str:
+        atype = (account.account_type or "").upper()
+        cur = (account.currency or "").upper()
+        if atype == "CASH":
+            return "CASH"
+        if cur == "VES":
+            return "BS"
+        if cur in {"USDT", "USDC", "BUSD"} or atype == "CRYPTO":
+            return "USDT"
+        return "USD_DIG"
+
+    @staticmethod
+    def infer_obligation_pocket(currency: str) -> str:
+        cur = (currency or "USDT").upper()
+        if cur == "USD":
+            return "CASH"
+        if cur == "USD_BCV":
+            return "USD_BCV"
+        if cur == "VES":
+            return "BS"
+        if cur == "COP":
+            return "COP"
+        return "USDT"
 
     def classify_movement(
         self,
@@ -461,4 +494,348 @@ class FinanceService:
             "daily": daily,
             "expenses_by_category": categories,
             "accounts": accounts,
+        }
+
+    # ---------- Balance Sheet, Obligations & Quick Daily Entry ----------
+
+    def serialize_obligation(self, ob) -> dict:
+        cur = (ob.currency or "USDT").upper()
+        amt = float(ob.amount or 0.0)
+        amt_usdt, rate_used = self.convert_to_usdt(amt, cur)
+        ves_equiv: Optional[float] = None
+        if cur == "USD_BCV" and rate_used:
+            ves_equiv = round(amt * rate_used, 2)
+        recent_adj = [
+            {
+                "uuid": a.uuid,
+                "delta": float(a.delta),
+                "previous_amount": float(a.previous_amount),
+                "new_amount": float(a.new_amount),
+                "note": a.note,
+                "created_at": a.created_at,
+            }
+            for a in (ob.adjustments or [])[:5]
+        ]
+        return {
+            "uuid": ob.uuid,
+            "side": ob.side,
+            "person_name": ob.person_name,
+            "currency": cur,
+            "amount": round(amt, 4),
+            "amount_usdt": round(amt_usdt, 2),
+            "rate_used": rate_used,
+            "ves_equivalent": ves_equiv,
+            "pocket": ob.pocket,
+            "notes": ob.notes,
+            "is_active": bool(ob.is_active),
+            "updated_at": ob.updated_at,
+            "recent_adjustments": recent_adj,
+        }
+
+    def get_balance_sheet(self) -> dict:
+        ves_info = self.repo.get_latest_usdt_rate("VES")
+        cop_info = self.repo.get_latest_usdt_rate("COP")
+        bcv_usd = self.repo.get_latest_bcv_usd_rate()
+
+        auto_providers = {"BANESCO", "BDV", "BINANCE"}
+        raw_accounts = self.repo.list_accounts(active_only=True)
+        accounts_out: list[dict] = []
+
+        pocket_avail: dict[str, float] = {"CASH": 0.0, "USDT": 0.0, "BS": 0.0, "USD_DIG": 0.0}
+        liquid_usdt = 0.0
+
+        for acc in raw_accounts:
+            bal = float(acc.current_balance or 0.0)
+            bal_usdt, _ = self.convert_to_usdt(bal, acc.currency)
+            pocket = self.infer_account_pocket(acc)
+            origin = "AUTO" if (acc.provider or "").upper() in auto_providers else "MANUAL"
+            liquid_usdt += bal_usdt
+            pocket_avail[pocket] = pocket_avail.get(pocket, 0.0) + bal_usdt
+            accounts_out.append(
+                {
+                    "uuid": acc.uuid,
+                    "provider": acc.provider,
+                    "account_type": acc.account_type,
+                    "label": acc.label,
+                    "currency": acc.currency,
+                    "pocket": pocket,
+                    "origin": origin,
+                    "current_balance": round(bal, 4),
+                    "current_balance_usdt": round(bal_usdt, 2),
+                    "last_synced_at": acc.last_synced_at,
+                    "is_active": bool(acc.is_active),
+                }
+            )
+
+        raw_obs = self.repo.list_obligations(active_only=False)
+        obligations_out: list[dict] = []
+        receivables_usdt = 0.0
+        liabilities_usdt = 0.0
+        pocket_liab: dict[str, float] = {"CASH": 0.0, "USDT": 0.0, "BS": 0.0}
+
+        for ob in raw_obs:
+            item = self.serialize_obligation(ob)
+            obligations_out.append(item)
+            if not ob.is_active:
+                continue
+            u = float(item["amount_usdt"])
+            if ob.side == "RECEIVABLE":
+                receivables_usdt += u
+            else:
+                liabilities_usdt += u
+                pk = (ob.pocket or "").upper()
+                if pk == "CASH":
+                    pocket_liab["CASH"] += u
+                elif pk in {"BS", "USD_BCV"}:
+                    pocket_liab["BS"] += u
+                else:
+                    pocket_liab["USDT"] += u
+
+        pocket_meta = [
+            ("CASH", "Efectivo Físico"),
+            ("USDT", "Crypto / USDT"),
+            ("BS", "Bancos en Bs / BCV"),
+        ]
+        pockets_out: list[dict] = []
+        alerts_out: list[dict] = []
+
+        for pk_key, pk_label in pocket_meta:
+            avail = round(pocket_avail.get(pk_key, 0.0), 2)
+            liab = round(pocket_liab.get(pk_key, 0.0), 2)
+            net = round(avail - liab, 2)
+            cov = 100 if liab <= 0 else min(100, max(0, round((avail / liab) * 100)))
+            status_val = "OK" if net >= 0 else "DEFICIT"
+            pockets_out.append(
+                {
+                    "pocket": pk_key,
+                    "label": pk_label,
+                    "available_usdt": avail,
+                    "liability_usdt": liab,
+                    "net_usdt": net,
+                    "coverage_pct": cov,
+                    "status": status_val,
+                }
+            )
+            if net < 0:
+                tone = "error" if pk_key == "CASH" else "warning"
+                alerts_out.append(
+                    {
+                        "tone": tone,
+                        "title": f"{pk_label} corto por -${abs(net):,.2f} USDT",
+                        "message": f"Tienes ${avail:,.2f} disponibles frente a ${liab:,.2f} de custodias/compromisos en este bolsillo.",
+                    }
+                )
+
+        gross_assets = round(liquid_usdt + receivables_usdt, 2)
+        net_worth = round(gross_assets - liabilities_usdt, 2)
+
+        return {
+            "liquid_usdt": round(liquid_usdt, 2),
+            "receivables_usdt": round(receivables_usdt, 2),
+            "liabilities_usdt": round(liabilities_usdt, 2),
+            "gross_assets_usdt": gross_assets,
+            "net_worth_usdt": net_worth,
+            "rates": {
+                "ves_per_usdt": ves_info[0] if ves_info else None,
+                "cop_per_usdt": cop_info[0] if cop_info else None,
+                "bcv_ves_per_usd": bcv_usd,
+            },
+            "pockets": pockets_out,
+            "alerts": alerts_out,
+            "accounts": accounts_out,
+            "obligations": obligations_out,
+        }
+
+    def create_snapshot(self, label: Optional[str] = None):
+        bs = self.get_balance_sheet()
+        if not label or not label.strip():
+            today_str = datetime.now(CARACAS_TZ).strftime("%d-%m-%Y %H:%M")
+            label = f"Corte {today_str}"
+        return self.repo.create_snapshot(
+            label=label,
+            liquid_usdt=bs["liquid_usdt"],
+            receivables_usdt=bs["receivables_usdt"],
+            liabilities_usdt=bs["liabilities_usdt"],
+            net_worth_usdt=bs["net_worth_usdt"],
+            ves_rate=bs["rates"]["ves_per_usdt"],
+            cop_rate=bs["rates"]["cop_per_usdt"],
+            bcv_rate=bs["rates"]["bcv_ves_per_usd"],
+            breakdown_json={
+                "pockets": bs["pockets"],
+                "accounts": [
+                    {"label": a["label"], "currency": a["currency"], "balance": a["current_balance"], "usdt": a["current_balance_usdt"]}
+                    for a in bs["accounts"]
+                ],
+                "obligations": [
+                    {"person": o["person_name"], "side": o["side"], "currency": o["currency"], "amount": o["amount"], "usdt": o["amount_usdt"]}
+                    for o in bs["obligations"]
+                    if o["is_active"]
+                ],
+            },
+        )
+
+    def _resolve_account_for_quick_entry(self, account_uuid: Optional[str], currency: str) -> FinanceAccount:
+        if account_uuid:
+            acc = self.repo.get_account_by_uuid(account_uuid)
+            if acc is not None:
+                return acc
+        accounts = self.repo.list_accounts(active_only=True)
+        cur = (currency or "USDT").upper()
+        for acc in accounts:
+            if acc.currency.upper() == cur:
+                return acc
+        if cur == "COP":
+            for acc in accounts:
+                if acc.provider.upper() == "BINANCE":
+                    return acc
+        if accounts:
+            return accounts[0]
+        return self.repo.create_account(
+            provider="MANUAL",
+            account_type="WALLET",
+            label="Caja General (USDT)",
+            currency="USDT",
+            current_balance=0.0,
+            current_balance_usdt=0.0,
+        )
+
+    def create_quick_entry(self, payload) -> dict:
+        occurred = payload.occurred_at or datetime.now(timezone.utc)
+        cur = (payload.currency or "COP").upper()
+        amt = float(payload.amount)
+        vol_usdt, _ = self.convert_to_usdt(amt, cur)
+        acc = self._resolve_account_for_quick_entry(payload.account_uuid, cur)
+        created_uuids: list[str] = []
+        my_profit_usdt = 0.0
+        partner_profit_usdt = 0.0
+        updated_ob_uuid: Optional[str] = None
+
+        if payload.kind in {"EXCHANGE_COL", "EXCHANGE_OTHER"}:
+            my_pct = float(payload.my_profit_pct)
+            partner_pct = float(payload.partner_profit_pct) if payload.kind == "EXCHANGE_COL" else 0.0
+            my_profit_usdt = round(vol_usdt * (my_pct / 100.0), 4)
+            partner_profit_usdt = round(vol_usdt * (partner_pct / 100.0), 4)
+            cat_flow = "Cambios Colombia" if payload.kind == "EXCHANGE_COL" else (payload.category or "Cambios")
+            desc_base = (payload.description or "").strip() or (
+                f"Cambio Colombia {amt:,.2f} {cur}" if payload.kind == "EXCHANGE_COL" else f"Cambio {amt:,.2f} {cur}"
+            )
+            ext_flow = f"quick:flow:{_uuid.uuid4()}"
+            items_to_ingest = [
+                {
+                    "external_id": ext_flow,
+                    "occurred_at": occurred,
+                    "direction": "IN",
+                    "amount": amt,
+                    "currency": cur,
+                    "channel": "OTHER",
+                    "classification": "BUSINESS_FLOW",
+                    "category": cat_flow,
+                    "description": desc_base,
+                    "is_manual": True,
+                    "classification_locked": True,
+                    "raw_payload": {
+                        "quick_kind": payload.kind,
+                        "my_profit_pct": my_pct,
+                        "partner_profit_pct": partner_pct,
+                        "partner_profit_usdt": partner_profit_usdt,
+                    },
+                }
+            ]
+            ext_profit = None
+            if my_profit_usdt > 0:
+                ext_profit = f"quick:profit:{_uuid.uuid4()}"
+                items_to_ingest.append(
+                    {
+                        "external_id": ext_profit,
+                        "occurred_at": occurred,
+                        "direction": "IN",
+                        "amount": my_profit_usdt,
+                        "currency": "USDT",
+                        "channel": "OTHER",
+                        "classification": "INCOME_EXCHANGE",
+                        "category": f"Ganancia {cat_flow} ({my_pct:g}%)",
+                        "description": f"{desc_base} · Tu {my_pct:g}%",
+                        "is_manual": True,
+                        "classification_locked": True,
+                        "raw_payload": {
+                            "quick_kind": payload.kind,
+                            "source_volume": amt,
+                            "source_currency": cur,
+                            "my_profit_pct": my_pct,
+                            "partner_profit_pct": partner_pct,
+                        },
+                    }
+                )
+            self.ingest_items(account=acc, source="QUICK_ENTRY", items=items_to_ingest)
+            for eid in [ext_flow, ext_profit]:
+                if eid:
+                    m = self.repo.get_movement_by_external_id(acc.id, eid)
+                    if m:
+                        created_uuids.append(m.uuid)
+
+        elif payload.kind == "EXPENSE_PERSONAL":
+            ext_exp = f"quick:exp:{_uuid.uuid4()}"
+            self.ingest_items(
+                account=acc,
+                source="QUICK_ENTRY",
+                items=[
+                    {
+                        "external_id": ext_exp,
+                        "occurred_at": occurred,
+                        "direction": "OUT",
+                        "amount": amt,
+                        "currency": cur,
+                        "channel": "OTHER",
+                        "classification": "EXPENSE_PERSONAL",
+                        "category": (payload.category or "").strip() or "Gasto personal",
+                        "description": (payload.description or "").strip() or "Gasto personal",
+                        "is_manual": True,
+                        "classification_locked": True,
+                    }
+                ],
+            )
+            m = self.repo.get_movement_by_external_id(acc.id, ext_exp)
+            if m:
+                created_uuids.append(m.uuid)
+
+        elif payload.kind == "CUSTODY":
+            ext_cust = f"quick:cust:{_uuid.uuid4()}"
+            ob_dir = payload.obligation_direction or "SUB"
+            mov_dir = "OUT" if ob_dir == "SUB" else "IN"
+            if payload.obligation_uuid:
+                ob = self.repo.get_obligation_by_uuid(payload.obligation_uuid)
+                if ob is not None:
+                    delta = -amt if ob_dir == "SUB" else amt
+                    self.repo.adjust_obligation(ob, delta=delta, note=payload.description)
+                    updated_ob_uuid = ob.uuid
+            self.ingest_items(
+                account=acc,
+                source="QUICK_ENTRY",
+                items=[
+                    {
+                        "external_id": ext_cust,
+                        "occurred_at": occurred,
+                        "direction": mov_dir,
+                        "amount": amt,
+                        "currency": cur,
+                        "channel": "OTHER",
+                        "classification": "TRANSFER_INTERNAL",
+                        "category": (payload.category or "").strip() or "Custodia / Préstamo",
+                        "description": (payload.description or "").strip() or "Movimiento de custodia",
+                        "is_manual": True,
+                        "classification_locked": True,
+                    }
+                ],
+            )
+            m = self.repo.get_movement_by_external_id(acc.id, ext_cust)
+            if m:
+                created_uuids.append(m.uuid)
+
+        return {
+            "kind": payload.kind,
+            "volume_usdt": round(vol_usdt, 2),
+            "my_profit_usdt": round(my_profit_usdt, 2),
+            "partner_profit_usdt": round(partner_profit_usdt, 2),
+            "created_movement_uuids": created_uuids,
+            "updated_obligation_uuid": updated_ob_uuid,
         }

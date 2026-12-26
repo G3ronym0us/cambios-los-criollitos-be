@@ -18,6 +18,7 @@ from app.schemas.finance import (
     FinanceAccountCreateRequest,
     FinanceAccountResponse,
     FinanceAccountUpdateRequest,
+    FinanceBalanceSheetResponse,
     FinanceCsvImportRequest,
     FinanceIngestRequest,
     FinanceIngestResponse,
@@ -25,8 +26,16 @@ from app.schemas.finance import (
     FinanceMovementListResponse,
     FinanceMovementResponse,
     FinanceMovementUpdateRequest,
+    FinanceObligationAdjustRequest,
+    FinanceObligationCreateRequest,
+    FinanceObligationResponse,
+    FinanceObligationUpdateRequest,
+    FinanceQuickEntryRequest,
+    FinanceQuickEntryResponse,
     FinanceRuleCreateRequest,
     FinanceRuleResponse,
+    FinanceSnapshotCreateRequest,
+    FinanceSnapshotResponse,
     FinanceSyncRunResponse,
     WeeklyFinanceSummaryResponse,
 )
@@ -95,6 +104,9 @@ def create_account(
     current_user: User = Depends(get_moderator_user),
 ):
     repo = FinanceRepository(db)
+    bal_usdt = None
+    if payload.current_balance is not None:
+        bal_usdt, _ = FinanceService(db).convert_to_usdt(payload.current_balance, payload.currency)
     acc = repo.create_account(
         provider=payload.provider,
         account_type=payload.account_type,
@@ -102,6 +114,7 @@ def create_account(
         currency=payload.currency,
         account_number_last4=payload.account_number_last4,
         current_balance=payload.current_balance,
+        current_balance_usdt=bal_usdt,
     )
     return FinanceAccountResponse.model_validate(acc)
 
@@ -361,3 +374,121 @@ def list_sync_runs(
     current_user: User = Depends(get_moderator_user),
 ):
     return [FinanceSyncRunResponse.model_validate(r) for r in FinanceRepository(db).list_sync_runs(limit=limit)]
+
+
+# ---------- Balance Sheet, Obligations, Snapshots & Quick Entry ----------
+
+@router.get("/admin/finance/balance-sheet", response_model=FinanceBalanceSheetResponse)
+def get_balance_sheet(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    return FinanceBalanceSheetResponse(**FinanceService(db).get_balance_sheet())
+
+
+@router.get("/admin/finance/obligations", response_model=list[FinanceObligationResponse])
+def list_obligations(
+    active_only: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    svc = FinanceService(db)
+    obs = FinanceRepository(db).list_obligations(active_only=active_only)
+    return [FinanceObligationResponse(**svc.serialize_obligation(o)) for o in obs]
+
+
+@router.post("/admin/finance/obligations", response_model=FinanceObligationResponse, status_code=status.HTTP_201_CREATED)
+def create_obligation(
+    payload: FinanceObligationCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    svc = FinanceService(db)
+    pocket = payload.pocket or svc.infer_obligation_pocket(payload.currency)
+    ob = FinanceRepository(db).create_obligation(
+        side=payload.side,
+        person_name=payload.person_name,
+        currency=payload.currency,
+        amount=payload.amount,
+        pocket=pocket,
+        notes=payload.notes,
+    )
+    return FinanceObligationResponse(**svc.serialize_obligation(ob))
+
+
+@router.patch("/admin/finance/obligations/{obligation_uuid}", response_model=FinanceObligationResponse)
+def update_obligation(
+    obligation_uuid: str,
+    payload: FinanceObligationUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    repo = FinanceRepository(db)
+    ob = repo.get_obligation_by_uuid(obligation_uuid)
+    if ob is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Registro no encontrado")
+    updated = repo.update_obligation(
+        ob,
+        person_name=payload.person_name,
+        currency=payload.currency,
+        amount=payload.amount,
+        pocket=payload.pocket,
+        notes=payload.notes,
+        is_active=payload.is_active,
+    )
+    return FinanceObligationResponse(**FinanceService(db).serialize_obligation(updated))
+
+
+@router.post("/admin/finance/obligations/{obligation_uuid}/adjust", response_model=FinanceObligationResponse)
+def adjust_obligation(
+    obligation_uuid: str,
+    payload: FinanceObligationAdjustRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    repo = FinanceRepository(db)
+    ob = repo.get_obligation_by_uuid(obligation_uuid)
+    if ob is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Registro no encontrado")
+    updated, _adj = repo.adjust_obligation(ob, delta=payload.delta, note=payload.note)
+    return FinanceObligationResponse(**FinanceService(db).serialize_obligation(updated))
+
+
+@router.delete("/admin/finance/obligations/{obligation_uuid}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_obligation(
+    obligation_uuid: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    if not FinanceRepository(db).delete_obligation(obligation_uuid):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Registro no encontrado")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/admin/finance/snapshots", response_model=list[FinanceSnapshotResponse])
+def list_snapshots(
+    limit: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    return [FinanceSnapshotResponse.model_validate(s) for s in FinanceRepository(db).list_snapshots(limit=limit)]
+
+
+@router.post("/admin/finance/snapshots", response_model=FinanceSnapshotResponse, status_code=status.HTTP_201_CREATED)
+def create_snapshot(
+    payload: FinanceSnapshotCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    snap = FinanceService(db).create_snapshot(label=payload.label)
+    return FinanceSnapshotResponse.model_validate(snap)
+
+
+@router.post("/admin/finance/quick-entry", response_model=FinanceQuickEntryResponse, status_code=status.HTTP_201_CREATED)
+def create_quick_entry(
+    payload: FinanceQuickEntryRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_moderator_user),
+):
+    res = FinanceService(db).create_quick_entry(payload)
+    return FinanceQuickEntryResponse(**res)

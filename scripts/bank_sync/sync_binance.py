@@ -242,6 +242,14 @@ class LocalBinanceClient:
                     found = True
         except Exception as exc:
             print(f"[Binance] Aviso saldo Funding: {exc}")
+        try:
+            p2p_funds = self._signed_request("POST", "/sapi/v1/asset/get-p2p-asset", {"asset": "USDT"})
+            for b in p2p_funds if isinstance(p2p_funds, list) else []:
+                if str(b.get("asset", "")).upper() == "USDT":
+                    total += float(b.get("free") or 0) + float(b.get("locked") or 0) + float(b.get("freeze") or 0)
+                    found = True
+        except Exception as exc:
+            print(f"[Binance] Aviso saldo Fondos P2P: {exc}")
         return round(total, 4) if found else None
 
 

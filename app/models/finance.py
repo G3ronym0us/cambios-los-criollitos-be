@@ -94,6 +94,68 @@ class FinanceClassificationRule(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class FinanceObligation(Base):
+    """Cuenta por cobrar (RECEIVABLE) o custodia/deuda con tercero (LIABILITY)."""
+
+    __tablename__ = "finance_obligations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    uuid = Column(String(36), unique=True, nullable=False, default=lambda: str(_uuid.uuid4()), index=True)
+    side = Column(String(16), nullable=False, index=True)           # RECEIVABLE | LIABILITY
+    person_name = Column(String(120), nullable=False)
+    currency = Column(String(16), nullable=False, default="USDT")   # USDT | USD | USD_BCV | VES | COP
+    amount = Column(Float, nullable=False, default=0.0)
+    pocket = Column(String(16), nullable=False, default="USDT")     # CASH | BS | USDT | COP | USD_BCV
+    notes = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    adjustments = relationship(
+        "FinanceObligationAdjustment",
+        back_populates="obligation",
+        cascade="all, delete-orphan",
+        order_by="FinanceObligationAdjustment.created_at.desc()",
+    )
+
+
+class FinanceObligationAdjustment(Base):
+    """Historial de abonos, entregas o aumentos sobre una custodia o cuenta por cobrar."""
+
+    __tablename__ = "finance_obligation_adjustments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    uuid = Column(String(36), unique=True, nullable=False, default=lambda: str(_uuid.uuid4()), index=True)
+    obligation_id = Column(Integer, ForeignKey("finance_obligations.id", ondelete="CASCADE"), nullable=False, index=True)
+    delta = Column(Float, nullable=False)
+    previous_amount = Column(Float, nullable=False)
+    new_amount = Column(Float, nullable=False)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    obligation = relationship("FinanceObligation", back_populates="adjustments")
+
+
+class FinanceSnapshot(Base):
+    """Corte histórico guardado del Patrimonio Neto en USDT."""
+
+    __tablename__ = "finance_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    uuid = Column(String(36), unique=True, nullable=False, default=lambda: str(_uuid.uuid4()), index=True)
+    label = Column(String(120), nullable=False)
+    snapshot_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    liquid_usdt = Column(Float, nullable=False, default=0.0)
+    receivables_usdt = Column(Float, nullable=False, default=0.0)
+    liabilities_usdt = Column(Float, nullable=False, default=0.0)
+    net_worth_usdt = Column(Float, nullable=False, default=0.0)
+    ves_rate = Column(Float, nullable=True)
+    cop_rate = Column(Float, nullable=True)
+    bcv_rate = Column(Float, nullable=True)
+    breakdown_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class FinanceSyncRun(Base):
     """Bitácora de sincronizaciones (Binance API, scraping local Banesco/BDV, importación CSV)."""
 

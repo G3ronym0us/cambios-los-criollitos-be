@@ -19,6 +19,7 @@ from app.core.bot_auth import BotPrincipal, get_bot_principal
 from app.core.dependencies import get_moderator_user
 from app.database.connection import Base, get_db
 from app.enums.user_roles import UserRole
+from app.models.bcv_rate import BcvRate
 from app.models.currency import Currency
 from app.models.currency_pair import CurrencyPair
 from app.models.exchange_rate import ExchangeRate
@@ -26,6 +27,9 @@ from app.models.finance import (
     FinanceAccount,
     FinanceClassificationRule,
     FinanceMovement,
+    FinanceObligation,
+    FinanceObligationAdjustment,
+    FinanceSnapshot,
     FinanceSyncRun,
 )
 from app.models.transaction import Transaction, TransactionProfitSplit, TransactionStatus
@@ -45,6 +49,7 @@ def finance_client():
         engine,
         tables=[
             User.__table__,
+            BcvRate.__table__,
             Currency.__table__,
             CurrencyPair.__table__,
             ExchangeRate.__table__,
@@ -53,6 +58,9 @@ def finance_client():
             FinanceAccount.__table__,
             FinanceMovement.__table__,
             FinanceClassificationRule.__table__,
+            FinanceObligation.__table__,
+            FinanceObligationAdjustment.__table__,
+            FinanceSnapshot.__table__,
             FinanceSyncRun.__table__,
         ],
     )
@@ -78,7 +86,16 @@ def finance_client():
         inverse_percentage=True,
         is_active=True,
     )
-    session.add(rate)
+    cop_rate = ExchangeRate(
+        currency_pair_id=2,
+        from_currency="COP",
+        to_currency="USDT",
+        rate=4000.0,
+        inverse_percentage=True,
+        is_active=True,
+    )
+    bcv = BcvRate(rate=800.0, source="test", currency="USD")
+    session.add_all([rate, cop_rate, bcv])
 
     banesco = FinanceAccount(
         provider="BANESCO",
@@ -232,3 +249,104 @@ def test_ingest_idempotent_usdt_conversion_rules_and_weekly_summary(finance_clie
     assert summary["health_status"] == "OVERSPENDING"
     assert summary["business_flow_out_usdt"] == 100.0
     assert summary["expenses_by_category"] == [{"category": "Salud", "amount_usdt": 30.0}]
+
+
+def test_balance_sheet_usd_bcv_pocket_deficit_and_snapshots(finance_client):
+    client, _db, _user, banesco, _bdv, binance_acc = finance_client
+
+    # Update Banesco (100,000 Bs = 100 USDT) and Binance (92.62 USDT)
+    assert client.patch(f"/admin/finance/accounts/{banesco.uuid}", json={"current_balance": 100000.0}).status_code == 200
+    assert client.patch(f"/admin/finance/accounts/{binance_acc.uuid}", json={"current_balance": 92.62}).status_code == 200
+
+    # Create manual USD Cash account ($380)
+    cash_res = client.post(
+        "/admin/finance/accounts",
+        json={
+            "provider": "CASH_USD",
+            "account_type": "CASH",
+            "label": "Efectivo USD Físico",
+            "currency": "USD",
+            "current_balance": 380.0,
+        },
+    )
+    assert cash_res.status_code == 201
+    assert cash_res.json()["current_balance_usdt"] == 380.0
+
+    # Add Dionis receivable (4,000,000 COP / 4000 = 1000 USDT)
+    r_dionis = client.post(
+        "/admin/finance/obligations",
+        json={"side": "RECEIVABLE", "person_name": "Dionis", "currency": "COP", "amount": 4000000.0},
+    )
+    assert r_dionis.status_code == 201
+    assert r_dionis.json()["amount_usdt"] == 1000.0
+
+    # Add Brayan cash custody ($480 USD -> causes -$100 CASH pocket deficit!)
+    r_brayan = client.post(
+        "/admin/finance/obligations",
+        json={"side": "LIABILITY", "person_name": "Brayan", "currency": "USD", "amount": 480.0},
+    )
+    assert r_brayan.status_code == 201
+
+    # Add Fabiola liability ($509 USD_BCV -> 509 * 800 BCV = 407,200 Bs / 1000 = 407.20 USDT!)
+    r_fabiola = client.post(
+        "/admin/finance/obligations",
+        json={"side": "LIABILITY", "person_name": "Fabiola", "currency": "USD_BCV", "amount": 509.0},
+    )
+    assert r_fabiola.status_code == 201
+    assert r_fabiola.json()["ves_equivalent"] == 407200.0
+    assert r_fabiola.json()["amount_usdt"] == 407.2
+
+    bs = client.get("/admin/finance/balance-sheet").json()
+    # Liquid = 100 + 92.62 + 380 = 572.62
+    assert bs["liquid_usdt"] == 572.62
+    assert bs["receivables_usdt"] == 1000.0
+    assert bs["liabilities_usdt"] == 887.2
+    assert bs["net_worth_usdt"] == 685.42
+    cash_pocket = next(p for p in bs["pockets"] if p["pocket"] == "CASH")
+    assert cash_pocket["net_usdt"] == -100.0
+    assert cash_pocket["status"] == "DEFICIT"
+    assert any(a["tone"] == "error" and "100.00" in a["title"] for a in bs["alerts"])
+
+    # Adjust Brayan custody (-$100 paid back) -> cash pocket becomes 0 OK
+    adj_res = client.post(
+        f"/admin/finance/obligations/{r_brayan.json()['uuid']}/adjust",
+        json={"delta": -100.0, "note": "Entregado en efectivo"},
+    )
+    assert adj_res.status_code == 200
+    assert adj_res.json()["amount"] == 380.0
+    assert len(adj_res.json()["recent_adjustments"]) == 1
+
+    # Save snapshot
+    snap_res = client.post("/admin/finance/snapshots", json={"label": "Corte inicial"})
+    assert snap_res.status_code == 201
+    assert snap_res.json()["net_worth_usdt"] == 785.42
+    snaps = client.get("/admin/finance/snapshots").json()
+    assert len(snaps) == 1
+
+
+def test_quick_entry_colombia_auto_calculates_4pct_profit(finance_client):
+    client, _db, _user, _banesco, _bdv, _binance = finance_client
+
+    res = client.post(
+        "/admin/finance/quick-entry",
+        json={
+            "kind": "EXCHANGE_COL",
+            "currency": "COP",
+            "amount": 400000.0,  # 100 USDT at 4000 COP/USDT
+            "my_profit_pct": 4.0,
+            "partner_profit_pct": 4.0,
+            "description": "Cambio cliente Dionis",
+            "occurred_at": "2026-12-26T15:00:00Z",
+        },
+    )
+    assert res.status_code == 201
+    data = res.json()
+    assert data["volume_usdt"] == 100.0
+    assert data["my_profit_usdt"] == 4.0
+    assert data["partner_profit_usdt"] == 4.0
+    assert len(data["created_movement_uuids"]) == 2
+
+    # Verify it flows directly into weekly summary exchange_profits_usdt!
+    summary = client.get("/admin/finance/summary?week_start=2026-12-26").json()
+    assert summary["exchange_profits_usdt"] == 4.0
+    assert summary["business_flow_in_usdt"] == 100.0

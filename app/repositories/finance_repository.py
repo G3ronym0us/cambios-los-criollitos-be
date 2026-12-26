@@ -4,11 +4,15 @@ from typing import Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.bcv_rate import BcvRate
 from app.models.exchange_rate import ExchangeRate
 from app.models.finance import (
     FinanceAccount,
     FinanceClassificationRule,
     FinanceMovement,
+    FinanceObligation,
+    FinanceObligationAdjustment,
+    FinanceSnapshot,
     FinanceSyncRun,
 )
 from app.models.transaction import Transaction, TransactionProfitSplit, TransactionStatus
@@ -46,6 +50,7 @@ class FinanceRepository:
         currency: str,
         account_number_last4: Optional[str] = None,
         current_balance: Optional[float] = None,
+        current_balance_usdt: Optional[float] = None,
     ) -> FinanceAccount:
         acc = FinanceAccount(
             provider=provider.upper().strip(),
@@ -54,6 +59,7 @@ class FinanceRepository:
             currency=currency.upper().strip(),
             account_number_last4=(account_number_last4 or "").strip() or None,
             current_balance=current_balance,
+            current_balance_usdt=current_balance_usdt,
         )
         self.db.add(acc)
         self.db.commit()
@@ -330,3 +336,149 @@ class FinanceRepository:
             .all()
         )
         return [(ts, float(val)) for ts, val in rows if ts is not None and val is not None]
+
+    def get_latest_bcv_usd_rate(self) -> Optional[float]:
+        row = (
+            self.db.query(BcvRate)
+            .filter(BcvRate.currency == "USD")
+            .order_by(BcvRate.fetched_at.desc(), BcvRate.id.desc())
+            .first()
+        )
+        if row is None:
+            row = self.db.query(BcvRate).order_by(BcvRate.fetched_at.desc(), BcvRate.id.desc()).first()
+        return float(row.rate) if row and row.rate and row.rate > 0 else None
+
+    # ---- Obligations (Receivables & Custodies/Liabilities) ----
+
+    def list_obligations(self, active_only: bool = False) -> list[FinanceObligation]:
+        q = self.db.query(FinanceObligation)
+        if active_only:
+            q = q.filter(FinanceObligation.is_active.is_(True))
+        return q.order_by(FinanceObligation.side.asc(), FinanceObligation.id.asc()).all()
+
+    def get_obligation_by_uuid(self, obligation_uuid: str) -> Optional[FinanceObligation]:
+        return self.db.query(FinanceObligation).filter(FinanceObligation.uuid == obligation_uuid).first()
+
+    def create_obligation(
+        self,
+        *,
+        side: str,
+        person_name: str,
+        currency: str,
+        amount: float,
+        pocket: str,
+        notes: Optional[str] = None,
+    ) -> FinanceObligation:
+        ob = FinanceObligation(
+            side=side.upper().strip(),
+            person_name=person_name.strip(),
+            currency=currency.upper().strip(),
+            amount=round(float(amount), 4),
+            pocket=pocket.upper().strip(),
+            notes=(notes or "").strip() or None,
+            is_active=True,
+        )
+        self.db.add(ob)
+        self.db.commit()
+        self.db.refresh(ob)
+        return ob
+
+    def update_obligation(
+        self,
+        ob: FinanceObligation,
+        *,
+        person_name: Optional[str] = None,
+        currency: Optional[str] = None,
+        amount: Optional[float] = None,
+        pocket: Optional[str] = None,
+        notes: Optional[str] = None,
+        is_active: Optional[bool] = None,
+    ) -> FinanceObligation:
+        if person_name is not None:
+            ob.person_name = person_name.strip()
+        if currency is not None:
+            ob.currency = currency.upper().strip()
+        if amount is not None:
+            ob.amount = round(float(amount), 4)
+        if pocket is not None:
+            ob.pocket = pocket.upper().strip()
+        if notes is not None:
+            ob.notes = notes.strip() or None
+        if is_active is not None:
+            ob.is_active = is_active
+        ob.updated_at = datetime.now(timezone.utc)
+        self.db.commit()
+        self.db.refresh(ob)
+        return ob
+
+    def adjust_obligation(
+        self,
+        ob: FinanceObligation,
+        *,
+        delta: float,
+        note: Optional[str] = None,
+    ) -> tuple[FinanceObligation, FinanceObligationAdjustment]:
+        prev = float(ob.amount or 0.0)
+        new_amt = round(max(0.0, prev + float(delta)), 4)
+        ob.amount = new_amt
+        ob.updated_at = datetime.now(timezone.utc)
+        adj = FinanceObligationAdjustment(
+            obligation_id=ob.id,
+            delta=round(float(delta), 4),
+            previous_amount=prev,
+            new_amount=new_amt,
+            note=(note or "").strip() or None,
+        )
+        self.db.add(adj)
+        self.db.commit()
+        self.db.refresh(ob)
+        self.db.refresh(adj)
+        return ob, adj
+
+    def delete_obligation(self, obligation_uuid: str) -> bool:
+        ob = self.get_obligation_by_uuid(obligation_uuid)
+        if ob is None:
+            return False
+        self.db.delete(ob)
+        self.db.commit()
+        return True
+
+    # ---- Snapshots ----
+
+    def list_snapshots(self, limit: int = 30) -> list[FinanceSnapshot]:
+        return (
+            self.db.query(FinanceSnapshot)
+            .order_by(FinanceSnapshot.snapshot_at.desc(), FinanceSnapshot.id.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def create_snapshot(
+        self,
+        *,
+        label: str,
+        liquid_usdt: float,
+        receivables_usdt: float,
+        liabilities_usdt: float,
+        net_worth_usdt: float,
+        ves_rate: Optional[float],
+        cop_rate: Optional[float],
+        bcv_rate: Optional[float],
+        breakdown_json: Optional[dict] = None,
+    ) -> FinanceSnapshot:
+        snap = FinanceSnapshot(
+            label=label.strip(),
+            snapshot_at=datetime.now(timezone.utc),
+            liquid_usdt=round(float(liquid_usdt), 2),
+            receivables_usdt=round(float(receivables_usdt), 2),
+            liabilities_usdt=round(float(liabilities_usdt), 2),
+            net_worth_usdt=round(float(net_worth_usdt), 2),
+            ves_rate=ves_rate,
+            cop_rate=cop_rate,
+            bcv_rate=bcv_rate,
+            breakdown_json=breakdown_json,
+        )
+        self.db.add(snap)
+        self.db.commit()
+        self.db.refresh(snap)
+        return snap

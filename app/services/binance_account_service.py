@@ -255,6 +255,14 @@ class BinanceAccountClient:
                     found_any = True
         except Exception:
             pass
+        try:
+            p2p_funds = await self._signed_request(session, "POST", "/sapi/v1/asset/get-p2p-asset", {"asset": "USDT"})
+            for b in p2p_funds if isinstance(p2p_funds, list) else []:
+                if str(b.get("asset", "")).upper() == "USDT":
+                    total += float(b.get("free") or 0) + float(b.get("locked") or 0) + float(b.get("freeze") or 0)
+                    found_any = True
+        except Exception:
+            pass
         return round(total, 4) if found_any else None
 
     async def fetch_all(self, days: int = 14) -> tuple[list[BinanceMovementItem], Optional[float]]:
